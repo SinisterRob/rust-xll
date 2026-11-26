@@ -1,0 +1,102 @@
+# Default configuration schema for rust-xll.
+# Copy and adapt this file as `xll.yaml` for any target Rust library crate.
+
+# Add-in metadata shown in Excel's Add-in Manager and Function Wizard.
+addin:
+  # Output filename stem (produces `<name>.xll`).
+  name: "my_addin"
+  # Human-readable name returned by xlAddInManagerInfo12.
+  display_name: "My Rust XLL Add-In"
+  # Default Excel Function Wizard category for exported UDFs.
+  category: "Rust XLL"
+  # Prefix prepended to Excel function names (e.g. "RK." -> "=RK.MACK(...)").
+  function_prefix: ""
+  # Handle prefix for opaque handle objects (e.g. "rk" -> "rk#1").
+  handle_prefix: "xll"
+  # Register stateless UDFs with `$` for Excel multi-threaded recalculation.
+  thread_safe: true
+  # Error representation on Result::Err or panic: "excel_error" (#VALUE!/#NUM!) or "error_string" ("#ERR: ...").
+  error_mode: "excel_error"
+  # Default orientation for 1D Vec<T> returns: "column" (N x 1) or "row" (1 x N).
+  default_vector_orientation: "column"
+  # Default handling of empty Excel cells (xltypeNil) in numeric ranges: "nan", "error", or "zero".
+  default_blank_policy: "nan"
+
+# Target Rust crate whose public functions will be transpiled into Excel UDFs.
+target:
+  # Cargo package name in the target crate's Cargo.toml.
+  package: "my-crate"
+  # Rust identifier (lib name, with underscores) used in `use <crate_name>::...`.
+  crate_name: "my_crate"
+  # Path to the target crate root (relative to this xll.yaml file or absolute).
+  path: "."
+  # Optional Cargo feature flags enabled on the target crate.
+  features: []
+
+# Build settings for deterministic 64-bit Windows MSVC cross-compilation.
+build:
+  # Target triple (64-bit Windows Excel).
+  target_triple: "x86_64-pc-windows-msvc"
+  # Cargo profile ("release" or "dev").
+  profile: "release"
+  # Build backend: "cargo-xwin" (Linux -> MSVC) or "cargo" (native Windows MSVC).
+  backend: "cargo-xwin"
+  # Statically link MSVC CRT (+crt-static) so the `.xll` has zero VCRUNTIME140.dll dependency.
+  crt_static: true
+  # Deterministic seed recorded in build manifest for reproducibility metadata.
+  seed: 42069
+
+# Optional 2D grid/matrix struct adapters so Excel ranges map directly to domain types
+# (such as TriangleView<'_> or MatrixView<'_>) without modifying the target crate.
+grid_adapters: {}
+# Example:
+# grid_adapters:
+#   TriangleView:
+#     rust_path: "reserving_kernels::types::TriangleView"
+#     rows_field: "n_origins"
+#     cols_field: "n_devs"
+#     data_field: "data"
+#     borrowed_slice: true
+#     blank_policy: "nan"
+
+# Optional Excel-string-to-Rust-enum adapters for unit enums.
+enum_adapters: {}
+# Example:
+# enum_adapters:
+#   MonotonicityPolicy:
+#     rust_path: "reserving_kernels::validate::MonotonicityPolicy"
+#     default_variant: "Strict"
+#     variants:
+#       strict: "Strict"
+#       allow_negative: "AllowNegativeIncrements"
+
+# Optional flat scalar config struct adapters expanded into positional Excel arguments.
+struct_adapters: {}
+# Example:
+# struct_adapters:
+#   BootstrapConfig:
+#     rust_path: "reserving_kernels::bootstrap_odp::BootstrapConfig"
+#     fields:
+#       - name: "iterations"
+#         ty: "usize"
+#         default: "1000"
+#       - name: "seed"
+#         ty: "u64"
+#         default: "42069"
+
+# Explicit list of Rust functions to transpile into Excel UDFs.
+# Leaving functions explicit keeps the Excel surface intentional, stable, and audited.
+exports: []
+# Example:
+# exports:
+#   - rust_path: "ldf::volume_weighted"
+#     excel_name: "LDF_VW"
+#     vector_orientation: "row"
+#   - rust_path: "mack::analyze"
+#     excel_name: "MACK"
+#     return_mode: "handle"
+#     fields:
+#       - "total_reserve"
+#       - "total_standard_error"
+#       - "reserve"
+#       - "standard_error"

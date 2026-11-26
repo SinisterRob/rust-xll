@@ -1,0 +1,9 @@
+/target
+/outputs
+**/*.xll
+**/*.dll
+**/*.lib
+**/*.exp
+**/*.pdb
+.DS_Store
+.robbit-refactor-cache.json

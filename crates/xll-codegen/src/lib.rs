@@ -1,0 +1,154 @@
+//! Config-first `syn` AST transpiler from pure-Rust libraries to 64-bit Excel XLL wrappers.
+
+pub mod config;
+pub mod emit;
+pub mod error;
+pub mod inspect;
+pub mod types;
+
+use std::path::Path;
+
+pub use config::{
+    AddinConfig, BlankPolicyConfig, BuildBackend, BuildConfig, BuildProfile, EnumAdapterConfig,
+    ErrorModeConfig, ExportSpec, GridAdapterConfig, ReturnMode, StructAdapterConfig,
+    StructAdapterField, TargetConfig, VectorOrientationConfig, XllConfig,
+};
+pub use emit::{ExportedUdfRecord, GeneratedCrate, LIFECYCLE_EXPORTS, generate_wrapper_crate};
+pub use error::CodegenError;
+pub use inspect::{CrateIndex, FnParam, InspectedField, InspectedFn, InspectedStruct};
+
+/// High-level entry point: load `xll.yaml`, inspect the target crate, and emit the XLL wrapper crate.
+pub fn transpile_from_config(
+    config: &XllConfig,
+    config_dir: &Path,
+    xll_abi_path: &Path,
+) -> Result<GeneratedCrate, CodegenError> {
+    let target_root = config.resolve_target_path(config_dir);
+    let index = CrateIndex::inspect_crate(&target_root)?;
+    let target_abs = target_root
+        .canonicalize()
+        .unwrap_or_else(|_| target_root.clone());
+    let abi_abs = xll_abi_path
+        .canonicalize()
+        .unwrap_or_else(|_| xll_abi_path.to_path_buf());
+    generate_wrapper_crate(config, &index, &target_abs, &abi_abs)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .canonicalize()
+            .expect("workspace root")
+    }
+
+    #[test]
+    fn sample_math_transpiles_deterministically() {
+        let root = workspace_root();
+        let sample_dir = root.join("examples").join("sample-math");
+        let cfg = XllConfig::load(&sample_dir.join("xll.yaml")).expect("load config");
+        let abi = root.join("crates").join("xll-abi");
+
+        let gen1 = transpile_from_config(&cfg, &sample_dir, &abi).expect("codegen 1");
+        let gen2 = transpile_from_config(&cfg, &sample_dir, &abi).expect("codegen 2");
+        assert_eq!(gen1, gen2, "codegen must be bit-for-bit deterministic");
+
+        // 6 base exports + 4 handle getters for SeriesStats = 10 UDFs.
+        assert_eq!(gen1.udfs.len(), 10);
+        assert!(gen1.udfs.iter().any(|u| u.excel_name == "SM.ADD"));
+        assert!(gen1.udfs.iter().any(|u| u.excel_name == "SM.ROW_SUMS"));
+        assert!(gen1.udfs.iter().any(|u| u.excel_name == "SM.SUMMARIZE"));
+        assert!(
+            gen1.udfs
+                .iter()
+                .any(|u| u.excel_name == "SM.SUMMARIZE.MEAN")
+        );
+        assert!(
+            gen1.udfs
+                .iter()
+                .any(|u| u.excel_name == "SM.SUMMARIZE.CUMSUM")
+        );
+        assert!(gen1.udfs.iter().any(|u| u.excel_name == "SM.SUMMARIZE_KV"));
+
+        // Verify exports.def contains all lifecycle exports + UDF symbols.
+        for lifecycle in LIFECYCLE_EXPORTS {
+            assert!(gen1.exports_def.contains(lifecycle), "missing {lifecycle}");
+        }
+        assert!(gen1.lib_rs.contains("pub extern \"system\" fn xll_add("));
+        assert!(gen1.lib_rs.contains("sample_math::MatrixView"));
+    }
+
+    #[test]
+    fn golden_exports_def_format_is_stable() {
+        let root = workspace_root();
+        let sample_dir = root.join("examples").join("sample-math");
+        let cfg = XllConfig::load(&sample_dir.join("xll.yaml")).expect("load config");
+        let abi = root.join("crates").join("xll-abi");
+        let generated = transpile_from_config(&cfg, &sample_dir, &abi).expect("codegen");
+
+        let expected = "\
+; Generated automatically by rust-xll.
+LIBRARY \"sample_math\"
+EXPORTS
+    xlAddInManagerInfo12
+    xlAutoClose
+    xlAutoFree12
+    xlAutoOpen
+    xlAutoRemove
+    xll_add
+    xll_row_sums
+    xll_safe_div
+    xll_scale_vec
+    xll_summarize
+    xll_summarize_count
+    xll_summarize_cumsum
+    xll_summarize_kv
+    xll_summarize_mean
+    xll_summarize_sum
+";
+        assert_eq!(generated.exports_def, expected);
+    }
+
+    #[test]
+    fn config_rejects_duplicate_excel_names_and_32bit_target() {
+        let yaml = r#"
+addin:
+  name: "bad"
+  display_name: "Bad"
+target:
+  package: "sample-math"
+  crate_name: "sample_math"
+  path: "."
+build:
+  target_triple: "i686-pc-windows-msvc"
+exports:
+  - rust_path: "add"
+"#;
+        let err = XllConfig::from_yaml_str(yaml).expect_err("32-bit must fail");
+        assert!(err.to_string().contains("x86_64-pc-windows-msvc"));
+
+        let dup_yaml = r#"
+addin:
+  name: "dup"
+  display_name: "Dup"
+target:
+  package: "sample-math"
+  crate_name: "sample_math"
+  path: "."
+exports:
+  - rust_path: "add"
+    excel_name: "SAME"
+  - rust_path: "safe_div"
+    excel_name: "SAME"
+"#;
+        let err = XllConfig::from_yaml_str(dup_yaml).expect_err("duplicate must fail");
+        assert!(err.to_string().contains("duplicate Excel function name"));
+    }
+}

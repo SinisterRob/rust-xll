@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests (including native generated-wrapper E2E)
+        run: cargo test --workspace
+      - name: Dry-run CLI build
+        run: cargo run -p xll-cli -- build --config examples/sample-math/xll.yaml --dry-run --output outputs/ci-dry-run
+
+  windows-xll-e2e:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build and PE-verify sample_math.xll natively on Windows MSVC
+        shell: pwsh
+        run: |
+          (Get-Content examples/sample-math/xll.yaml) -replace 'backend: "cargo-xwin"', 'backend: "cargo"' | Set-Content examples/sample-math/xll.win.yaml
+          cargo run -p xll-cli -- build --config examples/sample-math/xll.win.yaml --output outputs/win-e2e
+          cargo run -p xll-cli -- verify outputs/win-e2e/sample_math.xll --manifest outputs/win-e2e/manifest.json

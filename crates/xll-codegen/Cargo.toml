@@ -1,0 +1,23 @@
+[package]
+name = "xll-codegen"
+description = "Config-first syn AST transpiler emitting 64-bit Excel XLL wrapper crates from Rust libraries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.10"
+syn = { version = "2.0", features = ["full", "extra-traits"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+tempfile = "3.20"
+
+[lints]
+workspace = true

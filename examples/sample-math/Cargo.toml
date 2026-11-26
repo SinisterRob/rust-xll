@@ -1,0 +1,10 @@
+[package]
+name = "sample-math"
+description = "Deterministic fixture crate used to test rust-xll codegen, ABI marshalling, and cross-compilation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

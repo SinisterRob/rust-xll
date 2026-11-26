@@ -1,0 +1,59 @@
+# Deterministic fixture config for `sample-math`.
+
+addin:
+  name: "sample_math"
+  display_name: "Sample Math XLL"
+  category: "Sample Math"
+  function_prefix: "SM."
+  handle_prefix: "sm"
+  thread_safe: true
+  error_mode: "excel_error"
+  default_vector_orientation: "column"
+  default_blank_policy: "nan"
+
+target:
+  package: "sample-math"
+  crate_name: "sample_math"
+  path: "."
+  features: []
+
+build:
+  target_triple: "x86_64-pc-windows-msvc"
+  profile: "release"
+  backend: "cargo-xwin"
+  seed: 42069
+
+grid_adapters:
+  MatrixView:
+    rust_path: "sample_math::MatrixView"
+    rows_field: "rows"
+    cols_field: "cols"
+    data_field: "data"
+    borrowed_slice: true
+    blank_policy: "nan"
+
+exports:
+  - rust_path: "add"
+    excel_name: "ADD"
+  - rust_path: "safe_div"
+    excel_name: "SAFE_DIV"
+  - rust_path: "scale_vec"
+    excel_name: "SCALE_VEC"
+    vector_orientation: "row"
+  - rust_path: "row_sums"
+    excel_name: "ROW_SUMS"
+  - rust_path: "summarize"
+    excel_name: "SUMMARIZE"
+    return_mode: "handle"
+    fields:
+      - "count"
+      - "sum"
+      - "mean"
+      - "cumsum"
+  - rust_path: "summarize"
+    excel_name: "SUMMARIZE_KV"
+    return_mode: "key_value"
+    fields:
+      - "count"
+      - "sum"
+      - "mean"
