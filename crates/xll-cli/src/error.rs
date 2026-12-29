@@ -51,3 +51,10 @@ pub enum CliError {
     #[error("could not locate xll-abi crate; pass `--xll-abi-path <dir>` explicitly")]
     XllAbiNotFound,
 }
+
+pub fn io_at(path: impl Into<PathBuf>) -> impl FnOnce(std::io::Error) -> CliError {
+    move |source| CliError::Io {
+        path: path.into(),
+        source,
+    }
+}

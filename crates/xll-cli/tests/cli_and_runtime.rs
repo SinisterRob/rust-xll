@@ -43,6 +43,10 @@ fn cli_dry_run_writes_reproducible_manifest_and_snapshot() {
         String::from_utf8_lossy(&status.stderr)
     );
 
+    let summary = String::from_utf8(status.stdout).unwrap();
+    assert!(summary.contains("15 PE symbols expected"));
+    assert!(!summary.contains("verified"));
+
     let manifest_path = out_dir.path().join("manifest.json");
     let snapshot_path = out_dir.path().join("config.snapshot.yaml");
     let gen_lib = out_dir.path().join("generated").join("src").join("lib.rs");
@@ -76,7 +80,7 @@ fn cli_init_produces_valid_starter_yaml() {
             "--crate-name",
             "demo_pkg",
             "--target-path",
-            ".",
+            r"C:\tools\new project",
         ])
         .output()
         .expect("run init");
@@ -87,7 +91,42 @@ fn cli_init_produces_valid_starter_yaml() {
     );
     let cfg = XllConfig::load(&yaml_path).expect("starter yaml must validate");
     assert_eq!(cfg.addin.name, "demo_pkg");
+    assert_eq!(cfg.target.path, r"C:\tools\new project");
     assert_eq!(cfg.build.seed, 42069);
+}
+
+#[test]
+fn cli_inspect_reports_the_same_catalog_as_build() {
+    let config = workspace_root().join("examples/sample-math/xll.yaml");
+    let out = TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(rust_xll_bin())
+            .args(args)
+            .args(["--json", "-c"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let inspected = run(&["inspect"]);
+    let built = run(&[
+        "build",
+        "--dry-run",
+        "--output",
+        out.path().to_str().unwrap(),
+    ]);
+    assert_eq!(inspected["discovered_pub_functions"], 5);
+    assert_eq!(inspected["discovered_pub_structs"], 2);
+    assert_eq!(inspected["udfs"], built["udfs"]);
+    assert_eq!(
+        inspected["expected_pe_exports"],
+        built["expected_pe_exports"]
+    );
 }
 
 #[test]
@@ -150,6 +189,13 @@ fn execute_transpiled_udfs_end_to_end() {
         assert_eq!(elems[2].as_f64(), Some(6.0));
     }
     unsafe { xlAutoFree12(scaled) };
+
+    let doubled = xll_scale_vec(vec_in.as_raw(), &Xloper12::num(2.0));
+    let (rows, cols, cells) = unsafe { &*doubled }.as_multi().expect("row spill");
+    assert_eq!((rows, cols), (1, 3));
+    let values: Vec<_> = cells.iter().map(|c| c.as_f64().unwrap()).collect();
+    assert_eq!(values, [4.0, 8.0, 12.0]);
+    unsafe { xlAutoFree12(doubled) };
 
     // 4. 2D GridAdapter with blank -> NaN triangle cell: =SM.ROW_SUMS({10, 20; 30, <nil>})
     let tri = OwnedXloper12::multi(
@@ -419,4 +465,94 @@ fn reserving_kernels_udfs_match_published_math_and_leak_zero() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn repeated_builds_track_module_resolution_and_restore_modified_outputs() {
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    let out = root.join("out");
+    let src = root.join("src");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    let config = root.join("xll.yaml");
+    let yaml = "addin: {name: sample, display_name: Sample}
+target: {package: sample, crate_name: sample, path: '.'}
+exports: [{rust_path: 'nested::add'}]";
+    fs::write(&config, yaml).unwrap();
+    let body = |n: &str| format!("pub fn add({n}: f64) -> f64 {{ {n} }}");
+    fs::write(
+        src.join("lib.rs"),
+        format!("pub mod nested;\n//{}", " ".repeat(150_000)),
+    )
+    .unwrap();
+    let nested = src.join("nested/mod.rs");
+    fs::write(&nested, body("x")).unwrap();
+    let run = || {
+        Command::new(rust_xll_bin())
+            .args(["build", "--dry-run", "--json", "-c"])
+            .arg(&config)
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+    let catalog = || {
+        let result = run();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()["udfs"].clone()
+    };
+    let original = catalog();
+    let cache = out.join(".rust-xll-cache.json");
+    let saved = fs::read(&cache).unwrap();
+    let epoch = std::time::SystemTime::UNIX_EPOCH;
+    fs::File::options()
+        .write(true)
+        .open(&cache)
+        .unwrap()
+        .set_modified(epoch)
+        .unwrap();
+    assert_eq!(original, catalog());
+    assert_eq!(cache.metadata().unwrap().modified().unwrap(), epoch);
+
+    fs::write(&cache, b"broken").unwrap();
+    assert_eq!(original, catalog());
+    assert_eq!(fs::read(&cache).unwrap(), saved);
+    fs::remove_file(&cache).unwrap();
+    assert_eq!(original, catalog());
+    assert_eq!(fs::read(&cache).unwrap(), saved);
+    let metadata = out.join("generated/xll_metadata.json");
+    fs::remove_file(&metadata).unwrap();
+    assert_eq!(original, catalog());
+    assert!(metadata.is_file());
+    let wrapper = out.join("generated/src/lib.rs");
+    let clean = fs::read(&wrapper).unwrap();
+    fs::write(&wrapper, "edited").unwrap();
+    assert_eq!(original, catalog());
+    assert_eq!(fs::read(&wrapper).unwrap(), clean);
+    let stamp = nested.metadata().unwrap().modified().unwrap();
+    fs::write(&nested, body("y")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&nested)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    assert_eq!(catalog()[0]["arg_names"][0], "y");
+    let direct = src.join("nested.rs");
+    fs::write(&direct, body("z")).unwrap();
+    assert_eq!(catalog()[0]["arg_names"][0], "z");
+    fs::write(
+        &config,
+        yaml.replace("name: sample,", "name: sample, function_prefix: 'DEMO.',"),
+    )
+    .unwrap();
+    assert_eq!(catalog()[0]["excel_name"], "DEMO.NESTED_ADD");
+    fs::write(&direct, "pub fn add(").unwrap();
+    assert!(!run().status.success());
+    fs::remove_file(direct).unwrap();
+    assert_eq!(catalog()[0]["arg_names"][0], "y");
 }

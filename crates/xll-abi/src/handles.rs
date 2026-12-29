@@ -8,44 +8,33 @@
 //! All handles are cleared automatically on `xlAutoClose`.
 
 use core::any::Any;
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock, RwLockWriteGuard};
 
 use crate::error::AbiError;
 
 type AnyArc = Arc<dyn Any + Send + Sync>;
 
+#[derive(Default)]
 struct HandleRegistry {
-    next_id: AtomicU64,
-    entries: RwLock<HashMap<String, AnyArc>>,
+    last_id: u64,
+    entries: HashMap<String, AnyArc>,
 }
 
-impl HandleRegistry {
-    fn new() -> Self {
-        Self {
-            next_id: AtomicU64::new(1),
-            entries: RwLock::new(HashMap::new()),
-        }
-    }
-}
+static REGISTRY: LazyLock<RwLock<HandleRegistry>> = LazyLock::new(RwLock::default);
 
-fn registry() -> &'static HandleRegistry {
-    static REGISTRY: OnceLock<HandleRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(HandleRegistry::new)
+fn write_registry() -> RwLockWriteGuard<'static, HandleRegistry> {
+    REGISTRY
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Insert a Rust value into the global handle store and return its Excel token (`"<prefix>#<id>"`).
 pub fn insert<T: Send + Sync + 'static>(prefix: &str, value: T) -> String {
-    let reg = registry();
-    let id = reg.next_id.fetch_add(1, Ordering::SeqCst);
-    let key = format!("{prefix}#{id}");
-    let arc: AnyArc = Arc::new(value);
-    let mut guard = reg
-        .entries
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.insert(key.clone(), arc);
+    let mut reg = write_registry();
+    reg.last_id += 1;
+    let key = format!("{prefix}#{}", reg.last_id);
+    reg.entries.insert(key.clone(), Arc::new(value));
     key
 }
 
@@ -54,16 +43,15 @@ pub fn get<T: Send + Sync + 'static>(
     handle: &str,
     expected_type: &'static str,
 ) -> Result<Arc<T>, AbiError> {
-    let reg = registry();
-    let guard = reg
-        .entries
+    let cloned = REGISTRY
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = guard.get(handle).ok_or_else(|| AbiError::UnknownHandle {
-        handle: handle.to_string(),
-    })?;
-    let cloned = Arc::clone(entry);
-    drop(guard);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entries
+        .get(handle)
+        .cloned()
+        .ok_or_else(|| AbiError::UnknownHandle {
+            handle: handle.to_owned(),
+        })?;
     cloned
         .downcast::<T>()
         .map_err(|_| AbiError::HandleTypeMismatch {
@@ -75,34 +63,25 @@ pub fn get<T: Send + Sync + 'static>(
 /// Remove a single handle from the store. Returns `true` if the key existed.
 #[must_use]
 pub fn remove(handle: &str) -> bool {
-    let reg = registry();
-    let mut guard = reg
-        .entries
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.remove(handle).is_some()
+    let removed = write_registry().entries.remove(handle);
+    removed.is_some()
 }
 
 /// Clear all handles and reset the counter to `1` (called on `xlAutoClose`).
 pub fn clear() {
-    let reg = registry();
-    let mut guard = reg
-        .entries
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.clear();
-    reg.next_id.store(1, Ordering::SeqCst);
+    // Drop user objects after releasing the lock. Their destructors may use the registry.
+    let old = std::mem::take(&mut *write_registry());
+    drop(old);
 }
 
 /// Return the number of currently stored object handles.
 #[must_use]
 pub fn len() -> usize {
-    let reg = registry();
-    let guard = reg
-        .entries
+    REGISTRY
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.len()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entries
+        .len()
 }
 
 /// Return `true` when no handles are stored.

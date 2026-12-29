@@ -14,7 +14,7 @@ use crate::error::CodegenError;
 use crate::inspect::CrateIndex;
 use crate::types::{
     BaseReturnType, FieldValueType, ParamType, ResolvedField, ReturnSpec, ScalarType,
-    classify_param, classify_return,
+    classify_param, classify_return, parse_scalar_type_name,
 };
 
 /// Mandatory Excel XLL lifecycle export symbols.
@@ -46,7 +46,7 @@ pub struct ExportedUdfRecord {
 }
 
 /// Complete generated wrapper crate ready to be written to disk or inspected in `--dry-run` mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneratedCrate {
     /// Generated `Cargo.toml`.
     pub cargo_toml: String,
@@ -84,27 +84,33 @@ impl GeneratedCrate {
 }
 
 fn write_text(path: &Path, content: &str) -> Result<(), CodegenError> {
+    // Preserve mtimes so Cargo can reuse an unchanged wrapper in a shared target directory.
+    if fs::read(path).is_ok_and(|old| old == content.as_bytes()) {
+        return Ok(());
+    }
     fs::write(path, content).map_err(|source| CodegenError::Io {
         path: path.to_path_buf(),
         source,
     })
 }
 
-struct PlannedParam {
-    name: String,
-    kind: ParamType,
-    excel_arg_start: usize,
+/// Excel arguments can outnumber Rust parameters when a struct is flattened.
+#[derive(Default)]
+struct Inputs {
+    names: Vec<String>,
+    helps: Vec<String>,
+    args: Vec<String>,
+    code: String,
 }
 
 struct PlannedUdf {
     record: ExportedUdfRecord,
     arg_helps: Vec<String>,
     rust_fn_body: String,
-    param_count: usize,
 }
 
 /// How a generated wrapper crate should depend on `xll-abi`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum AbiDependency<'a> {
     /// Local path dependency (workspace dev runs, CI, or explicit `--xll-abi-path`).
     Path(&'a Path),
@@ -136,10 +142,9 @@ pub fn generate_wrapper_crate_with_abi(
     target_crate_abs: &Path,
     xll_abi: AbiDependency<'_>,
 ) -> Result<GeneratedCrate, CodegenError> {
-    config.validate()?;
+    let mut names = config.validate_names()?;
 
     let mut planned: Vec<PlannedUdf> = Vec::new();
-    let error_mode_expr = error_mode_tokens(config.addin.error_mode);
 
     for exp in &config.exports {
         let inspected =
@@ -151,10 +156,10 @@ pub fn generate_wrapper_crate_with_abi(
                     rust_path: exp.rust_path.clone(),
                 })?;
 
-        let mut params = Vec::with_capacity(inspected.params.len());
-        let mut arg_names = Vec::new();
-        let mut arg_helps = Vec::new();
-
+        let mut inputs = Inputs::default();
+        let blank_policy = exp
+            .blank_policy
+            .unwrap_or(config.addin.default_blank_policy);
         for p in &inspected.params {
             let kind = classify_param(
                 &p.ty,
@@ -164,66 +169,8 @@ pub fn generate_wrapper_crate_with_abi(
                 &exp.rust_path,
                 &p.name,
             )?;
-            let excel_arg_start = arg_names.len();
-            match &kind {
-                ParamType::StructAdapter { adapter_key, .. } => {
-                    let adapter = config.struct_adapters.get(adapter_key).ok_or_else(|| {
-                        CodegenError::InvalidConfig(format!(
-                            "missing struct_adapter '{adapter_key}'"
-                        ))
-                    })?;
-                    for field in &adapter.fields {
-                        let sc = parse_scalar_type_name(&field.ty).ok_or_else(|| {
-                            CodegenError::UnsupportedType {
-                                function: exp.rust_path.clone(),
-                                context: format!("struct_adapter.{adapter_key}.{}", field.name),
-                                ty: field.ty.clone(),
-                            }
-                        })?;
-                        arg_names.push(field.name.clone());
-                        let help = if let Some(def) = &field.default {
-                            format!(
-                                "{} (optional {}, default {})",
-                                field.name,
-                                sc.wizard_hint(),
-                                def
-                            )
-                        } else {
-                            format!("{} ({})", field.name, sc.wizard_hint())
-                        };
-                        arg_helps.push(help);
-                    }
-                }
-                ParamType::EnumAdapter { adapter_key } => {
-                    let adapter = config.enum_adapters.get(adapter_key).ok_or_else(|| {
-                        CodegenError::InvalidConfig(format!("missing enum_adapter '{adapter_key}'"))
-                    })?;
-                    let choices = adapter
-                        .variants
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("|");
-                    arg_names.push(p.name.clone());
-                    let help = if let Some(def) = &adapter.default_variant {
-                        format!("{} (optional: {choices}; default {def})", p.name)
-                    } else {
-                        format!("{} ({choices})", p.name)
-                    };
-                    arg_helps.push(help);
-                }
-                _ => {
-                    arg_names.push(p.name.clone());
-                    arg_helps.push(format!("{} ({})", p.name, kind.wizard_hint()));
-                }
-            }
-            params.push(PlannedParam {
-                name: p.name.clone(),
-                kind,
-                excel_arg_start,
-            });
+            inputs.push(config, exp, &p.name, &kind, blank_policy)?;
         }
-
         let ret_spec = classify_return(
             inspected.return_type.as_ref(),
             index,
@@ -231,20 +178,7 @@ pub fn generate_wrapper_crate_with_abi(
             &exp.rust_path,
         )?;
 
-        let c_name = config.resolve_c_name(exp);
-        let excel_name = config.resolve_excel_name(exp);
-        let category = exp
-            .category
-            .as_deref()
-            .unwrap_or(&config.addin.category)
-            .to_string();
         let thread_safe = exp.thread_safe.unwrap_or(config.addin.thread_safe);
-        let vector_orientation = exp
-            .vector_orientation
-            .unwrap_or(config.addin.default_vector_orientation);
-        let blank_policy = exp
-            .blank_policy
-            .unwrap_or(config.addin.default_blank_policy);
         let help = exp
             .help
             .clone()
@@ -257,51 +191,35 @@ pub fn generate_wrapper_crate_with_abi(
                 }
             });
 
-        let excel_param_count = arg_names.len();
-        let type_text = build_type_text(excel_param_count, thread_safe);
-
-        let (body, handle_getters) = emit_udf_body(
-            config,
-            exp,
-            &params,
-            &ret_spec,
-            blank_policy,
-            vector_orientation,
-            error_mode_expr,
-            &c_name,
-            &excel_name,
-            &category,
-            thread_safe,
-        )?;
-
+        let record = ExportedUdfRecord {
+            c_name: config.resolve_c_name(exp),
+            excel_name: config.resolve_excel_name(exp),
+            type_text: build_type_text(inputs.names.len(), thread_safe),
+            arg_names: inputs.names,
+            category: exp
+                .category
+                .clone()
+                .unwrap_or_else(|| config.addin.category.clone()),
+            function_help: help,
+            rust_source: format!("{}::{}", config.target.crate_name, exp.rust_path),
+        };
+        let (body, handle_getters) =
+            emit_udf_body(config, exp, &record, &ret_spec, inputs.code, &inputs.args)?;
         planned.push(PlannedUdf {
-            record: ExportedUdfRecord {
-                c_name,
-                excel_name,
-                type_text,
-                arg_names,
-                category,
-                function_help: help,
-                rust_source: format!("{}::{}", config.target.crate_name, exp.rust_path),
-            },
-            arg_helps,
+            record,
+            arg_helps: inputs.helps,
             rust_fn_body: body,
-            param_count: excel_param_count,
         });
-        planned.extend(handle_getters);
+        for getter in handle_getters {
+            names.insert(&getter.record.excel_name, &getter.record.c_name)?;
+            planned.push(getter);
+        }
     }
 
     let cargo_toml = emit_cargo_toml(config, target_crate_abs, xll_abi);
     let build_rs = emit_build_rs();
 
-    let mut expected_pe_exports: Vec<String> =
-        LIFECYCLE_EXPORTS.iter().map(|s| (*s).to_string()).collect();
-    for u in &planned {
-        expected_pe_exports.push(u.record.c_name.clone());
-    }
-    expected_pe_exports.sort();
-    expected_pe_exports.dedup();
-
+    let expected_pe_exports: Vec<_> = names.symbols.into_iter().collect();
     let exports_def = emit_exports_def(&config.addin.name, &expected_pe_exports);
     let lib_rs = emit_lib_rs(config, &planned);
     let udfs = planned.into_iter().map(|p| p.record).collect();
@@ -317,59 +235,30 @@ pub fn generate_wrapper_crate_with_abi(
 }
 
 fn build_type_text(n_args: usize, thread_safe: bool) -> String {
-    let mut s = String::with_capacity(n_args + 2);
-    // Return type: Q (LPXLOPER12)
-    s.push('Q');
-    // Each argument: Q (LPXLOPER12, auto-coerced from references by Excel)
-    for _ in 0..n_args {
-        s.push('Q');
-    }
+    // Q describes both the XLOPER12 return value and each argument.
+    let mut s = "Q".repeat(n_args + 1);
     if thread_safe {
         s.push('$');
     }
     s
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_udf_body(
     config: &XllConfig,
     exp: &ExportSpec,
-    params: &[PlannedParam],
+    record: &ExportedUdfRecord,
     ret_spec: &ReturnSpec,
-    blank_policy: BlankPolicyConfig,
-    vector_orientation: VectorOrientationConfig,
-    error_mode_expr: &str,
-    c_name: &str,
-    excel_name: &str,
-    category: &str,
-    thread_safe: bool,
+    inputs: String,
+    args: &[String],
 ) -> Result<(String, Vec<PlannedUdf>), CodegenError> {
-    let mut body = String::new();
-    let _ = writeln!(
-        body,
-        "    xll_abi::catch_udf({error_mode_expr}, || -> Result<xll_abi::OwnedXloper12, xll_abi::AbiError> {{"
+    let error_mode_expr = error_mode_tokens(config.addin.error_mode);
+    let vector_orientation = exp
+        .vector_orientation
+        .unwrap_or(config.addin.default_vector_orientation);
+    let mut body = format!(
+        "    xll_abi::catch_udf({error_mode_expr}, || -> Result<xll_abi::OwnedXloper12, xll_abi::AbiError> {{\n{inputs}"
     );
-
-    let mut call_args = Vec::with_capacity(params.len());
-    for (idx, param) in params.iter().enumerate() {
-        let val_ident = format!("val_{idx}");
-        emit_param_extract(
-            &mut body,
-            config,
-            param,
-            param.excel_arg_start,
-            &val_ident,
-            blank_policy,
-        );
-        call_args.push(param_call_expr(&param.kind, &val_ident));
-    }
-
-    let fn_call = format!(
-        "{}::{}({})",
-        config.target.crate_name,
-        exp.rust_path,
-        call_args.join(", ")
-    );
+    let fn_call = format!("{}({})", record.rust_source, args.join(", "));
     if ret_spec.is_result {
         let _ = writeln!(
             body,
@@ -432,11 +321,16 @@ fn emit_udf_body(
                     let _ = writeln!(body, "        {expr}");
                 }
                 ReturnMode::KeyValue => {
-                    let scalar_fields: Vec<&ResolvedField> = selected
-                        .iter()
-                        .filter(|f| matches!(f.ty, FieldValueType::Scalar(_)))
-                        .collect();
-                    if scalar_fields.is_empty() {
+                    let _ = writeln!(body, "        let rows = vec![");
+                    let mut has_scalar = false;
+                    for f in selected {
+                        if let FieldValueType::Scalar(sc) = f.ty {
+                            has_scalar = true;
+                            let value = emit_scalar_to_xloper(sc, &format!("result.{}", f.name));
+                            let _ = writeln!(body, "            ({:?}, {value}),", f.name);
+                        }
+                    }
+                    if !has_scalar && exp.return_mode != ReturnMode::Table {
                         return Err(CodegenError::InvalidStructField {
                             function: exp.rust_path.clone(),
                             struct_name: ident.clone(),
@@ -444,77 +338,36 @@ fn emit_udf_body(
                             reason: "key_value mode requires at least one scalar field".to_string(),
                         });
                     }
-                    let _ = writeln!(body, "        let rows = vec![");
-                    for f in scalar_fields {
-                        if let FieldValueType::Scalar(sc) = f.ty {
-                            let val_expr = emit_scalar_to_xloper(sc, &format!("result.{}", f.name));
-                            let _ = writeln!(body, "            ({:?}, {val_expr}),", f.name);
-                        }
-                    }
-                    let _ = writeln!(body, "        ];");
                     let _ = writeln!(
                         body,
-                        "        xll_abi::convert::to_xloper_key_value_table(rows)"
+                        "        ];\n        xll_abi::convert::to_xloper_key_value_table(rows)"
                     );
                 }
                 ReturnMode::Table | ReturnMode::Auto => {
-                    let vec_fields: Vec<&ResolvedField> = selected
-                        .iter()
-                        .filter(|f| {
-                            matches!(f.ty, FieldValueType::VecF64 | FieldValueType::VecUsize)
-                        })
-                        .collect();
-                    if vec_fields.is_empty() {
-                        // Fall back to key-value if no vector fields are selected.
-                        let _ = writeln!(body, "        let rows = vec![");
-                        for f in &selected {
-                            if let FieldValueType::Scalar(sc) = f.ty {
-                                let val_expr =
-                                    emit_scalar_to_xloper(sc, &format!("result.{}", f.name));
-                                let _ = writeln!(body, "            ({:?}, {val_expr}),", f.name);
-                            }
-                        }
-                        let _ = writeln!(body, "        ];");
+                    let _ = writeln!(body, "        let mut columns = Vec::new();");
+                    let mut headers = Vec::new();
+                    for f in selected {
+                        let convert = match f.ty {
+                            FieldValueType::VecF64 => "to_xloper_f64_table_cell",
+                            FieldValueType::VecUsize => "to_xloper_usize",
+                            FieldValueType::Scalar(_) => continue,
+                        };
+                        headers.push(format!("{:?}", f.name));
                         let _ = writeln!(
                             body,
-                            "        xll_abi::convert::to_xloper_key_value_table(rows)"
+                            "        columns.push(result.{}.iter().map(|&v| xll_abi::convert::{convert}(v)).collect());",
+                            f.name
                         );
-                    } else {
-                        let _ = writeln!(body, "        let mut columns = Vec::new();");
-                        let mut hdrs = Vec::with_capacity(vec_fields.len());
-                        for f in &vec_fields {
-                            hdrs.push(format!("{:?}", f.name));
-                            match f.ty {
-                                FieldValueType::VecF64 => {
-                                    let _ = writeln!(
-                                        body,
-                                        "        columns.push(result.{}.iter().map(|&v| xll_abi::convert::to_xloper_f64_table_cell(v)).collect());",
-                                        f.name
-                                    );
-                                }
-                                FieldValueType::VecUsize => {
-                                    let _ = writeln!(
-                                        body,
-                                        "        columns.push(result.{}.iter().map(|&v| xll_abi::convert::to_xloper_usize(v)).collect());",
-                                        f.name
-                                    );
-                                }
-                                FieldValueType::Scalar(_) => {}
-                            }
-                        }
-                        if exp.headers {
-                            let _ = writeln!(
-                                body,
-                                "        xll_abi::convert::to_xloper_column_table(Some(&[{}]), columns)",
-                                hdrs.join(", ")
-                            );
-                        } else {
-                            let _ = writeln!(
-                                body,
-                                "        xll_abi::convert::to_xloper_column_table(None, columns)"
-                            );
-                        }
                     }
+                    let labels = if exp.headers {
+                        format!("Some(&[{}])", headers.join(", "))
+                    } else {
+                        "None".into()
+                    };
+                    let _ = writeln!(
+                        body,
+                        "        xll_abi::convert::to_xloper_column_table({labels}, columns)"
+                    );
                 }
                 ReturnMode::Handle => {
                     let _ = writeln!(
@@ -524,6 +377,8 @@ fn emit_udf_body(
                     );
                     let _ = writeln!(body, "        xll_abi::convert::to_xloper_str(&handle_key)");
 
+                    let c_name = &record.c_name;
+                    let excel_name = &record.excel_name;
                     let full_struct_path = format!("{}::{rust_path}", config.target.crate_name);
                     for f in &selected {
                         let getter_c = format!("{c_name}_{}", sanitize_ident(&f.name));
@@ -533,38 +388,31 @@ fn emit_udf_body(
                         } else {
                             f.doc_summary.clone()
                         };
-                        let mut g_body = String::new();
-                        let _ = writeln!(
-                            g_body,
-                            "    xll_abi::catch_udf({error_mode_expr}, || -> Result<xll_abi::OwnedXloper12, xll_abi::AbiError> {{"
-                        );
-                        let _ = writeln!(
-                            g_body,
-                            "        let key = xll_abi::convert::from_xloper_string(arg0, \"handle\")?;"
-                        );
-                        let _ = writeln!(
-                            g_body,
-                            "        let obj = xll_abi::handles::get::<{full_struct_path}>(&key, {:?})?;",
-                            ident
-                        );
                         let ret_expr =
                             emit_field_to_xloper(f, &format!("obj.{}", f.name), orient_expr);
-                        let _ = writeln!(g_body, "        {ret_expr}");
-                        let _ = writeln!(g_body, "    }})");
-
+                        let g_body = format!(
+                            r#"    xll_abi::catch_udf({error_mode_expr}, || -> Result<xll_abi::OwnedXloper12, xll_abi::AbiError> {{
+        let key = xll_abi::convert::from_xloper_string(arg0, "handle")?;
+        let obj = xll_abi::handles::get::<{full_struct_path}>(&key, {ident:?})?;
+        {ret_expr}
+    }})
+"#
+                        );
                         getters.push(PlannedUdf {
                             record: ExportedUdfRecord {
                                 c_name: getter_c,
                                 excel_name: getter_excel,
-                                type_text: build_type_text(1, thread_safe),
+                                type_text: build_type_text(
+                                    1,
+                                    exp.thread_safe.unwrap_or(config.addin.thread_safe),
+                                ),
                                 arg_names: vec!["handle".to_string()],
-                                category: category.to_string(),
+                                category: record.category.clone(),
                                 function_help: getter_help,
                                 rust_source: format!("{full_struct_path}::{}", f.name),
                             },
                             arg_helps: vec![format!("Object handle returned by {excel_name}")],
                             rust_fn_body: g_body,
-                            param_count: 1,
                         });
                     }
                 }
@@ -576,16 +424,13 @@ fn emit_udf_body(
     Ok((body, getters))
 }
 
-fn select_struct_fields(
+fn select_struct_fields<'a>(
     exp: &ExportSpec,
     struct_ident: &str,
-    available: &[ResolvedField],
-) -> Result<Vec<ResolvedField>, CodegenError> {
-    if exp.return_mode == ReturnMode::Field {
-        return Ok(available.to_vec());
-    }
-    if exp.fields.is_empty() {
-        return Ok(available.to_vec());
+    available: &'a [ResolvedField],
+) -> Result<Vec<&'a ResolvedField>, CodegenError> {
+    if exp.return_mode == ReturnMode::Field || exp.fields.is_empty() {
+        return Ok(available.iter().collect());
     }
     let mut selected = Vec::with_capacity(exp.fields.len());
     for req in &exp.fields {
@@ -597,182 +442,182 @@ fn select_struct_fields(
                 reason: "requested field does not exist or is not Excel-mappable".to_string(),
             });
         };
-        selected.push(found.clone());
+        selected.push(found);
     }
     Ok(selected)
 }
 
-fn resolve_return_mode(mode: ReturnMode, selected: &[ResolvedField]) -> ReturnMode {
-    if mode != ReturnMode::Auto {
-        return mode;
-    }
-    if selected
-        .iter()
-        .any(|f| matches!(f.ty, FieldValueType::VecF64 | FieldValueType::VecUsize))
-    {
-        ReturnMode::Table
-    } else {
-        ReturnMode::KeyValue
-    }
-}
-
-fn parse_scalar_type_name(name: &str) -> Option<ScalarType> {
-    match name {
-        "f64" => Some(ScalarType::F64),
-        "i64" => Some(ScalarType::I64),
-        "i32" => Some(ScalarType::I32),
-        "u32" => Some(ScalarType::U32),
-        "u64" => Some(ScalarType::U64),
-        "usize" => Some(ScalarType::Usize),
-        "bool" => Some(ScalarType::Bool),
-        "String" => Some(ScalarType::String),
-        _ => None,
+fn resolve_return_mode(mode: ReturnMode, selected: &[&ResolvedField]) -> ReturnMode {
+    match mode {
+        ReturnMode::Auto | ReturnMode::Table
+            if selected
+                .iter()
+                .all(|f| matches!(f.ty, FieldValueType::Scalar(_))) =>
+        {
+            ReturnMode::KeyValue
+        }
+        ReturnMode::Auto => ReturnMode::Table,
+        _ => mode,
     }
 }
 
-fn emit_param_extract(
-    body: &mut String,
-    config: &XllConfig,
-    param: &PlannedParam,
-    arg_start: usize,
-    val_ident: &str,
-    blank_policy: BlankPolicyConfig,
-) {
-    let raw_ident = format!("arg{arg_start}");
-    let bp = blank_policy_tokens(blank_policy);
-    match &param.kind {
-        ParamType::Scalar(sc) => {
-            let parser = scalar_parser_fn(*sc);
-            let _ = writeln!(
-                body,
-                "        let {val_ident} = {parser}({raw_ident}, {:?})?;",
-                param.name
-            );
+impl Inputs {
+    fn push(
+        &mut self,
+        config: &XllConfig,
+        exp: &ExportSpec,
+        name: &str,
+        kind: &ParamType,
+        blank_policy: BlankPolicyConfig,
+    ) -> Result<(), CodegenError> {
+        let arg_start = self.names.len();
+        let val_ident = format!("val_{}", self.args.len());
+        let raw_ident = format!("arg{arg_start}");
+        let body = &mut self.code;
+        self.args.push(param_call_expr(kind, &val_ident));
+        if !matches!(kind, ParamType::StructAdapter { .. }) {
+            self.names.push(name.to_owned());
+            if !matches!(kind, ParamType::EnumAdapter { .. }) {
+                self.helps.push(format!("{name} ({})", kind.wizard_hint()));
+            }
         }
-        ParamType::StrRef => {
-            let _ = writeln!(
-                body,
-                "        let {val_ident} = xll_abi::convert::from_xloper_string({raw_ident}, {:?})?;",
-                param.name
-            );
-        }
-        ParamType::SliceF64 | ParamType::VecF64 => {
-            let _ = writeln!(
-                body,
-                "        let {val_ident} = xll_abi::convert::from_xloper_vec_f64({raw_ident}, {:?}, {bp})?;",
-                param.name
-            );
-        }
-        ParamType::SliceUsize | ParamType::VecUsize => {
-            let _ = writeln!(
-                body,
-                "        let {val_ident} = xll_abi::convert::from_xloper_vec_usize({raw_ident}, {:?})?;",
-                param.name
-            );
-        }
-        ParamType::GridAdapter { adapter_key, .. } => {
-            if let Some(adapter) = config.grid_adapters.get(adapter_key) {
+        // classify_param resolves each adapter key against this same configuration.
+        match kind {
+            ParamType::Scalar(_)
+            | ParamType::StrRef
+            | ParamType::SliceF64
+            | ParamType::VecF64
+            | ParamType::SliceUsize
+            | ParamType::VecUsize
+            | ParamType::Option(_) => {
+                let bp = blank_policy_tokens(blank_policy);
+                let (kind, optional) = match kind {
+                    ParamType::Option(inner) => (inner.as_ref(), true),
+                    other => (other, false),
+                };
+                let parser = match kind {
+                    ParamType::Scalar(sc) => scalar_parser_fn(*sc),
+                    ParamType::StrRef => scalar_parser_fn(ScalarType::String),
+                    ParamType::SliceUsize | ParamType::VecUsize => {
+                        "xll_abi::convert::from_xloper_vec_usize"
+                    }
+                    ParamType::SliceF64 | ParamType::VecF64 => {
+                        "xll_abi::convert::from_xloper_vec_f64"
+                    }
+                    _ => {
+                        return Err(CodegenError::InvalidConfig(format!(
+                            "unsupported optional argument '{name}'"
+                        )));
+                    }
+                };
+                let args = format!("{raw_ident}, {:?}", name);
+                let numeric_range = matches!(kind, ParamType::SliceF64 | ParamType::VecF64);
+                let call = match (optional, numeric_range) {
+                    (true, true) => format!(
+                        "xll_abi::convert::from_xloper_option({args}, |p, a| {parser}(p, a, {bp}))"
+                    ),
+                    (true, false) => {
+                        format!("xll_abi::convert::from_xloper_option({args}, {parser})")
+                    }
+                    (false, true) => format!("{parser}({args}, {bp})"),
+                    (false, false) => format!("{parser}({args})"),
+                };
+                let _ = writeln!(body, "        let {val_ident} = {call}?;");
+            }
+            ParamType::GridAdapter { adapter_key, .. } => {
+                let adapter = &config.grid_adapters[adapter_key];
                 let grid_bp = blank_policy_tokens(adapter.blank_policy.unwrap_or(blank_policy));
                 let _ = writeln!(
                     body,
                     "        let {val_ident}_grid = xll_abi::convert::from_xloper_grid2d({raw_ident}, {:?}, {grid_bp})?;",
-                    param.name
+                    name
                 );
-                let data_expr = if adapter.borrowed_slice {
-                    format!("&{val_ident}_grid.data")
-                } else {
-                    format!("{val_ident}_grid.data")
-                };
+                let borrow = if adapter.borrowed_slice { "&" } else { "" };
                 let _ = writeln!(
                     body,
-                    "        let {val_ident} = {} {{ {}: {val_ident}_grid.rows, {}: {val_ident}_grid.cols, {}: {data_expr} }};",
+                    "        let {val_ident} = {} {{ {}: {val_ident}_grid.rows, {}: {val_ident}_grid.cols, {}: {borrow}{val_ident}_grid.data }};",
                     adapter.rust_path, adapter.rows_field, adapter.cols_field, adapter.data_field
                 );
             }
-        }
-        ParamType::EnumAdapter { adapter_key } => {
-            if let Some(adapter) = config.enum_adapters.get(adapter_key) {
-                if let Some(default_variant) = &adapter.default_variant {
-                    let _ = writeln!(
-                        body,
-                        "        let {val_ident}_raw = xll_abi::convert::from_xloper_option({raw_ident}, {:?}, xll_abi::convert::from_xloper_string)?;",
-                        param.name
+            ParamType::EnumAdapter { adapter_key } => {
+                let adapter = &config.enum_adapters[adapter_key];
+                let path = &adapter.rust_path;
+                let choices = adapter
+                    .variants
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let indent = if let Some(default) = &adapter.default_variant {
+                    self.helps
+                        .push(format!("{name} (optional: {choices}; default {default})"));
+                    let _ = writeln!(body,
+                        "        let {val_ident}_raw = xll_abi::convert::from_xloper_option({raw_ident}, {name:?}, xll_abi::convert::from_xloper_string)?;
+        let {val_ident} = match {val_ident}_raw {{
+            None => {path}::{default},
+            Some(label) => match label.trim().to_ascii_lowercase().as_str() {{"
                     );
-                    let _ = writeln!(body, "        let {val_ident} = match {val_ident}_raw {{");
-                    let _ = writeln!(
-                        body,
-                        "            None => {}::{default_variant},",
-                        adapter.rust_path
-                    );
-                    let _ = writeln!(
-                        body,
-                        "            Some(label) => match label.trim().to_ascii_lowercase().as_str() {{"
-                    );
-                    for (label, variant) in &adapter.variants {
-                        let _ = writeln!(
-                            body,
-                            "                {:?} => {}::{variant},",
-                            label.to_ascii_lowercase(),
-                            adapter.rust_path
-                        );
-                    }
-                    let _ = writeln!(
-                        body,
-                        "                other => return Err(xll_abi::AbiError::DomainError(format!(\"unknown {} value '{{other}}' for argument '{}'\"))),",
-                        adapter_key, param.name
-                    );
-                    let _ = writeln!(body, "            }},");
-                    let _ = writeln!(body, "        }};");
+                    "                "
                 } else {
+                    self.helps.push(format!("{name} ({choices})"));
+                    let _ = writeln!(body,
+                        "        let {val_ident}_raw = xll_abi::convert::from_xloper_string({raw_ident}, {name:?})?;
+        let {val_ident} = match {val_ident}_raw.trim().to_ascii_lowercase().as_str() {{"
+                    );
+                    "            "
+                };
+                for (label, variant) in &adapter.variants {
                     let _ = writeln!(
                         body,
-                        "        let {val_ident}_raw = xll_abi::convert::from_xloper_string({raw_ident}, {:?})?;",
-                        param.name
+                        "{indent}{:?} => {path}::{variant},",
+                        label.to_ascii_lowercase()
                     );
-                    let _ = writeln!(
-                        body,
-                        "        let {val_ident} = match {val_ident}_raw.trim().to_ascii_lowercase().as_str() {{"
-                    );
-                    for (label, variant) in &adapter.variants {
-                        let _ = writeln!(
-                            body,
-                            "            {:?} => {}::{variant},",
-                            label.to_ascii_lowercase(),
-                            adapter.rust_path
-                        );
-                    }
-                    let _ = writeln!(
-                        body,
-                        "            other => return Err(xll_abi::AbiError::DomainError(format!(\"unknown {} value '{{other}}' for argument '{}'\"))),",
-                        adapter_key, param.name
-                    );
-                    let _ = writeln!(body, "        }};");
                 }
+                let _ = writeln!(
+                    body,
+                    "{indent}other => return Err(xll_abi::AbiError::DomainError(format!(\"unknown {} value '{{other}}' for argument '{}'\"))),",
+                    adapter_key, name
+                );
+                if adapter.default_variant.is_some() {
+                    let _ = writeln!(body, "            }},");
+                }
+                let _ = writeln!(body, "        }};");
             }
-        }
-        ParamType::StructAdapter { adapter_key, .. } => {
-            if let Some(adapter) = config.struct_adapters.get(adapter_key) {
+            ParamType::StructAdapter { adapter_key, .. } => {
+                let adapter = &config.struct_adapters[adapter_key];
                 let mut field_inits = Vec::with_capacity(adapter.fields.len());
                 for (offset, field) in adapter.fields.iter().enumerate() {
                     let arg_var = format!("arg{}", arg_start + offset);
                     let f_var = format!("{val_ident}_f{offset}");
-                    if let Some(sc) = parse_scalar_type_name(&field.ty) {
-                        let parser = scalar_parser_fn(sc);
-                        if let Some(default_expr) = &field.default {
-                            let _ = writeln!(
-                                body,
-                                "        let {f_var} = xll_abi::convert::from_xloper_option({arg_var}, {:?}, {parser})?.unwrap_or({default_expr});",
-                                field.name
-                            );
-                        } else {
-                            let _ = writeln!(
-                                body,
-                                "        let {f_var} = {parser}({arg_var}, {:?})?;",
-                                field.name
-                            );
+                    let sc = parse_scalar_type_name(&field.ty).ok_or_else(|| {
+                        CodegenError::UnsupportedType {
+                            function: exp.rust_path.clone(),
+                            context: format!("struct_adapter.{adapter_key}.{}", field.name),
+                            ty: field.ty.clone(),
                         }
-                        field_inits.push(format!("{}: {f_var}", field.name));
+                    })?;
+                    let parser = scalar_parser_fn(sc);
+                    let hint = sc.wizard_hint();
+                    self.names.push(field.name.clone());
+                    if let Some(default) = &field.default {
+                        self.helps.push(format!(
+                            "{} (optional {hint}, default {default})",
+                            field.name
+                        ));
+                        let _ = writeln!(
+                            body,
+                            "        let {f_var} = xll_abi::convert::from_xloper_option({arg_var}, {:?}, {parser})?.unwrap_or({default});",
+                            field.name
+                        );
+                    } else {
+                        self.helps.push(format!("{} ({hint})", field.name));
+                        let _ = writeln!(
+                            body,
+                            "        let {f_var} = {parser}({arg_var}, {:?})?;",
+                            field.name
+                        );
                     }
+                    field_inits.push(format!("{}: {f_var}", field.name));
                 }
                 let _ = writeln!(
                     body,
@@ -781,79 +626,39 @@ fn emit_param_extract(
                     field_inits.join(", ")
                 );
             }
+            ParamType::HandleInput { struct_rust_path } => {
+                let full_ty = format!("{}::{struct_rust_path}", config.target.crate_name);
+                let _ = writeln!(
+                    body,
+                    "        let {val_ident}_key = xll_abi::convert::from_xloper_string({raw_ident}, {name:?})?;
+        let {val_ident} = xll_abi::handles::get::<{full_ty}>(&{val_ident}_key, {struct_rust_path:?})?;"
+                );
+            }
         }
-        ParamType::HandleInput { struct_rust_path } => {
-            let full_ty = format!("{}::{struct_rust_path}", config.target.crate_name);
-            let _ = writeln!(
-                body,
-                "        let {val_ident}_key = xll_abi::convert::from_xloper_string({raw_ident}, {:?})?;",
-                param.name
-            );
-            let _ = writeln!(
-                body,
-                "        let {val_ident} = xll_abi::handles::get::<{full_ty}>(&{val_ident}_key, {:?})?;",
-                struct_rust_path
-            );
-        }
-        ParamType::Option(inner) => match &**inner {
-            ParamType::Scalar(sc) => {
-                let parser = scalar_parser_fn(*sc);
-                let _ = writeln!(
-                    body,
-                    "        let {val_ident} = xll_abi::convert::from_xloper_option({raw_ident}, {:?}, {parser})?;",
-                    param.name
-                );
-            }
-            ParamType::StrRef => {
-                let _ = writeln!(
-                    body,
-                    "        let {val_ident} = xll_abi::convert::from_xloper_option({raw_ident}, {:?}, xll_abi::convert::from_xloper_string)?;",
-                    param.name
-                );
-            }
-            ParamType::SliceF64 | ParamType::VecF64 => {
-                let _ = writeln!(
-                    body,
-                    "        let {val_ident} = xll_abi::convert::from_xloper_option({raw_ident}, {:?}, |p, a| xll_abi::convert::from_xloper_vec_f64(p, a, {bp}))?;",
-                    param.name
-                );
-            }
-            ParamType::SliceUsize | ParamType::VecUsize => {
-                let _ = writeln!(
-                    body,
-                    "        let {val_ident} = xll_abi::convert::from_xloper_option({raw_ident}, {:?}, xll_abi::convert::from_xloper_vec_usize)?;",
-                    param.name
-                );
-            }
-            _ => {
-                let _ = writeln!(body, "        let {val_ident} = None;");
-            }
-        },
+        Ok(())
     }
 }
 
 fn param_call_expr(kind: &ParamType, val_ident: &str) -> String {
     match kind {
-        ParamType::Scalar(_)
-        | ParamType::VecF64
-        | ParamType::VecUsize
-        | ParamType::EnumAdapter { .. } => val_ident.to_string(),
         ParamType::StrRef => format!("{val_ident}.as_str()"),
         ParamType::SliceF64 | ParamType::SliceUsize => format!("{val_ident}.as_slice()"),
-        ParamType::GridAdapter { pass_by_ref, .. }
-        | ParamType::StructAdapter { pass_by_ref, .. } => {
-            if *pass_by_ref {
-                format!("&{val_ident}")
-            } else {
-                val_ident.to_string()
-            }
+        ParamType::GridAdapter {
+            pass_by_ref: true, ..
         }
+        | ParamType::StructAdapter {
+            pass_by_ref: true, ..
+        } => format!("&{val_ident}"),
         ParamType::HandleInput { .. } => format!("{val_ident}.as_ref()"),
-        ParamType::Option(inner) => match &**inner {
-            ParamType::StrRef => format!("{val_ident}.as_deref()"),
-            ParamType::SliceF64 | ParamType::SliceUsize => format!("{val_ident}.as_deref()"),
-            _ => val_ident.to_string(),
-        },
+        ParamType::Option(inner)
+            if matches!(
+                **inner,
+                ParamType::StrRef | ParamType::SliceF64 | ParamType::SliceUsize
+            ) =>
+        {
+            format!("{val_ident}.as_deref()")
+        }
+        _ => val_ident.to_owned(),
     }
 }
 
@@ -939,14 +744,7 @@ fn emit_cargo_toml(
     let features_clause = if config.target.features.is_empty() {
         String::new()
     } else {
-        let joined = config
-            .target
-            .features
-            .iter()
-            .map(|f| format!("{f:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(", features = [{joined}]")
+        format!(", features = {:?}", config.target.features)
     };
 
     format!(
@@ -1025,49 +823,44 @@ fn emit_exports_def(addin_name: &str, sorted_exports: &[String]) -> String {
 }
 
 fn emit_lib_rs(config: &XllConfig, planned: &[PlannedUdf]) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "//! Generated automatically by rust-xll. Do not edit manually."
-    );
-    let _ = writeln!(out, "#![allow(clippy::all)]");
-    let _ = writeln!(out, "#![allow(unused_variables)]");
-    let _ = writeln!(out, "#![allow(dead_code)]");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "use xll_abi::{{UdfSpec, Xloper12}};");
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "const ADDIN_DISPLAY_NAME: &str = {:?};",
+    let mut out = format!(
+        r#"//! Generated automatically by rust-xll. Do not edit manually.
+#![allow(clippy::all)]
+#![allow(unused_variables)]
+#![allow(dead_code)]
+
+use xll_abi::{{UdfSpec, Xloper12}};
+
+const ADDIN_DISPLAY_NAME: &str = {:?};
+
+/// Static Excel UDF registration table.
+pub const UDF_SPECS: &[UdfSpec] = &[
+"#,
         config.addin.display_name
     );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "/// Static Excel UDF registration table.");
-    let _ = writeln!(out, "pub const UDF_SPECS: &[UdfSpec] = &[");
     for udf in planned {
-        let arg_names_joined = udf.record.arg_names.join(", ");
-        let helps_joined = udf
-            .arg_helps
-            .iter()
-            .map(|h| format!("{h:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(out, "    UdfSpec {{");
-        let _ = writeln!(out, "        c_name: {:?},", udf.record.c_name);
-        let _ = writeln!(out, "        excel_name: {:?},", udf.record.excel_name);
-        let _ = writeln!(out, "        type_text: {:?},", udf.record.type_text);
-        let _ = writeln!(out, "        arg_names: {:?},", arg_names_joined);
-        let _ = writeln!(out, "        category: {:?},", udf.record.category);
+        let record = &udf.record;
         let _ = writeln!(
             out,
-            "        function_help: {:?},",
-            udf.record.function_help
+            r#"    UdfSpec {{
+        c_name: {:?},
+        excel_name: {:?},
+        type_text: {:?},
+        arg_names: {:?},
+        category: {:?},
+        function_help: {:?},
+        arg_helps: &{:?},
+    }},"#,
+            record.c_name,
+            record.excel_name,
+            record.type_text,
+            record.arg_names.join(", "),
+            record.category,
+            record.function_help,
+            udf.arg_helps
         );
-        let _ = writeln!(out, "        arg_helps: &[{helps_joined}],");
-        let _ = writeln!(out, "    }},");
     }
-    let _ = writeln!(out, "];");
-    let _ = writeln!(out);
+    out.push_str("];\n\n");
 
     // Lifecycle exports.
     let _ = writeln!(
@@ -1105,7 +898,7 @@ pub extern "system" fn xlAddInManagerInfo12(px_action: *const Xloper12) -> *mut 
     );
 
     for udf in planned {
-        let args_sig = (0..udf.param_count)
+        let args_sig = (0..udf.record.arg_names.len())
             .map(|i| format!("arg{i}: *const Xloper12"))
             .collect::<Vec<_>>()
             .join(", ");

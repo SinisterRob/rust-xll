@@ -4,6 +4,19 @@ All notable changes to `rust-xll` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- `inspect` reads the target crate once. Repeated builds preserve unchanged wrapper files so Cargo can reuse prior work.
+- `build` caches wrappers for larger libraries and checks source contents and module resolution before reuse. The manifest hashes the same binary bytes that passed PE verification.
+- `init` writes a shorter configuration with the same defaults and escapes Windows paths.
+- Numeric ranges and tables use fewer intermediate buffers.
+
+### Fixed
+- Reject duplicate worksheet names and symbols, including generated getters and lifecycle exports. Report unsupported optional adapters instead of passing `None`.
+- Resolve modules nested inside inline modules, reject out-of-range signed integers, and roll back partial registrations when Excel rejects a function.
+- Distinguish expected exports in dry runs from verified exports in builds. Bound PE directory reads by the available file data.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

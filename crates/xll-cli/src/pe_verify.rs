@@ -6,7 +6,6 @@
 //! exported symbol name in the PE export directory.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -36,70 +35,49 @@ pub struct PeExportReport {
     pub imports: Vec<String>,
 }
 
-/// Parse a PE32+ file from disk and extract its header metadata and export names.
-pub fn inspect_pe_exports(path: &Path) -> Result<PeExportReport, CliError> {
-    let bytes = fs::read(path).map_err(|source| CliError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    parse_pe_exports_bytes(&bytes).map_err(|reason| CliError::PeVerificationFailed {
-        path: path.to_path_buf(),
-        reason,
-    })
-}
-
-/// Verify that `path` is a valid 64-bit Windows DLL exporting all mandatory
-/// Excel XLL lifecycle symbols plus every symbol in `required_exports`.
+/// Verify the Excel lifecycle and requested UDF exports in an AMD64 DLL.
 pub fn verify_xll_binary(
     path: &Path,
+    bytes: &[u8],
     required_exports: &[String],
 ) -> Result<PeExportReport, CliError> {
-    let report = inspect_pe_exports(path)?;
-
+    let invalid = |reason| CliError::PeVerificationFailed {
+        path: path.to_owned(),
+        reason,
+    };
+    let report = parse_pe_exports_bytes(bytes).map_err(invalid)?;
     if report.machine != IMAGE_FILE_MACHINE_AMD64 {
-        return Err(CliError::PeVerificationFailed {
-            path: path.to_path_buf(),
-            reason: format!(
-                "expected AMD64 machine 0x{IMAGE_FILE_MACHINE_AMD64:04X}, got 0x{:04X}",
-                report.machine
-            ),
-        });
+        return Err(invalid(format!(
+            "expected AMD64 machine 0x{IMAGE_FILE_MACHINE_AMD64:04X}, got 0x{:04X}",
+            report.machine
+        )));
     }
     if !report.is_dll {
-        return Err(CliError::PeVerificationFailed {
-            path: path.to_path_buf(),
-            reason: "IMAGE_FILE_DLL characteristic bit is not set".to_string(),
-        });
+        return Err(invalid(
+            "IMAGE_FILE_DLL characteristic bit is not set".into(),
+        ));
     }
     if !report.is_pe32_plus {
-        return Err(CliError::PeVerificationFailed {
-            path: path.to_path_buf(),
-            reason: "binary is not PE32+ (64-bit)".to_string(),
-        });
+        return Err(invalid("binary is not PE32+ (64-bit)".into()));
     }
 
-    let present: BTreeSet<&str> = report.exports.iter().map(String::as_str).collect();
-    let mut missing = Vec::new();
-    for sym in LIFECYCLE_EXPORTS {
-        if !present.contains(*sym) {
-            missing.push((*sym).to_string());
-        }
-    }
-    for sym in required_exports {
-        if !present.contains(sym.as_str()) {
-            missing.push(sym.clone());
-        }
-    }
-    missing.sort();
-    missing.dedup();
-
+    let missing: BTreeSet<_> = LIFECYCLE_EXPORTS
+        .iter()
+        .copied()
+        .chain(required_exports.iter().map(String::as_str))
+        .filter(|sym| {
+            report
+                .exports
+                .binary_search_by_key(sym, String::as_str)
+                .is_err()
+        })
+        .collect();
     if !missing.is_empty() {
-        return Err(CliError::PeVerificationFailed {
-            path: path.to_path_buf(),
-            reason: format!("missing required PE exports: {}", missing.join(", ")),
-        });
+        return Err(invalid(format!(
+            "missing required PE exports: {}",
+            missing.into_iter().collect::<Vec<_>>().join(", ")
+        )));
     }
-
     Ok(report)
 }
 
@@ -150,31 +128,18 @@ pub fn parse_pe_exports_bytes(bytes: &[u8]) -> Result<PeExportReport, String> {
     if opt_header_size < 120 || opt_offset + opt_header_size > bytes.len() {
         return Err("optional header truncated or too small for PE32+".to_string());
     }
-    let magic = read_u16(bytes, opt_offset)?;
-    let is_pe32_plus = magic == PE32_PLUS_MAGIC;
-    if !is_pe32_plus {
-        return Ok(PeExportReport {
-            machine,
-            is_dll,
-            is_pe32_plus,
-            dll_name: String::new(),
-            exports: Vec::new(),
-            imports: Vec::new(),
-        });
-    }
-
-    // PE32+ NumberOfRvaAndSizes is at OptionalHeader + 108 (0x6C);
-    // DataDirectory[0] (Export Table) at + 112 (0x70), DataDirectory[1] (Import Table) at + 120 (0x78).
+    let mut report = PeExportReport {
+        machine,
+        is_dll,
+        is_pe32_plus: read_u16(bytes, opt_offset)? == PE32_PLUS_MAGIC,
+        dll_name: String::new(),
+        exports: Vec::new(),
+        imports: Vec::new(),
+    };
+    // PE32+ data directories start at offset 112, immediately after the count.
     let num_data_dirs = read_u32(bytes, opt_offset + 108)?;
-    if num_data_dirs == 0 {
-        return Ok(PeExportReport {
-            machine,
-            is_dll,
-            is_pe32_plus,
-            dll_name: String::new(),
-            exports: Vec::new(),
-            imports: Vec::new(),
-        });
+    if !report.is_pe32_plus || num_data_dirs == 0 {
+        return Ok(report);
     }
     let export_rva = read_u32(bytes, opt_offset + 112)?;
     let export_size = read_u32(bytes, opt_offset + 116)?;
@@ -202,17 +167,9 @@ pub fn parse_pe_exports_bytes(bytes: &[u8]) -> Result<PeExportReport, String> {
         });
     }
 
-    let imports = parse_import_dlls(bytes, &sections, import_rva, import_size)?;
-
+    report.imports = parse_import_dlls(bytes, &sections, import_rva, import_size)?;
     if export_rva == 0 || export_size == 0 {
-        return Ok(PeExportReport {
-            machine,
-            is_dll,
-            is_pe32_plus,
-            dll_name: String::new(),
-            exports: Vec::new(),
-            imports,
-        });
+        return Ok(report);
     }
 
     let export_dir_off = rva_to_file_offset(&sections, export_rva)
@@ -221,33 +178,25 @@ pub fn parse_pe_exports_bytes(bytes: &[u8]) -> Result<PeExportReport, String> {
     let num_names = read_u32(bytes, export_dir_off + 24)? as usize;
     let addr_of_names_rva = read_u32(bytes, export_dir_off + 32)?;
 
-    let dll_name = if let Some(off) = rva_to_file_offset(&sections, name_rva) {
-        read_c_string(bytes, off)?
-    } else {
-        String::new()
-    };
+    if let Some(off) = rva_to_file_offset(&sections, name_rva) {
+        report.dll_name = read_c_string(bytes, off)?;
+    }
 
-    let mut exports = Vec::with_capacity(num_names);
     if num_names > 0 {
         let names_off = rva_to_file_offset(&sections, addr_of_names_rva)
             .ok_or_else(|| format!("could not map AddressOfNames RVA 0x{addr_of_names_rva:08X}"))?;
+        if num_names > bytes.len().saturating_sub(names_off) / 4 {
+            return Err("export name table out of bounds".into());
+        }
         for idx in 0..num_names {
             let entry_rva = read_u32(bytes, names_off + idx * 4)?;
             let str_off = rva_to_file_offset(&sections, entry_rva)
                 .ok_or_else(|| format!("could not map export name RVA 0x{entry_rva:08X}"))?;
-            exports.push(read_c_string(bytes, str_off)?);
+            report.exports.push(read_c_string(bytes, str_off)?);
         }
     }
-    exports.sort();
-
-    Ok(PeExportReport {
-        machine,
-        is_dll,
-        is_pe32_plus,
-        dll_name,
-        exports,
-        imports,
-    })
+    report.exports.sort();
+    Ok(report)
 }
 
 fn parse_import_dlls(
@@ -259,31 +208,21 @@ fn parse_import_dlls(
     if import_rva == 0 || import_size == 0 {
         return Ok(Vec::new());
     }
-    let Some(mut off) = rva_to_file_offset(sections, import_rva) else {
-        return Ok(Vec::new());
-    };
+    let start = rva_to_file_offset(sections, import_rva)
+        .ok_or_else(|| format!("could not map import directory RVA 0x{import_rva:08X}"))?;
+    let descriptors = bytes
+        .get(start..start + import_size as usize)
+        .ok_or("import directory out of bounds")?;
     let mut dlls = Vec::new();
-    // Each IMAGE_IMPORT_DESCRIPTOR is 20 bytes; terminated by an all-zero descriptor.
-    while off + 20 <= bytes.len() {
-        let orig_first_thunk = read_u32(bytes, off)?;
-        let time_date = read_u32(bytes, off + 4)?;
-        let forwarder = read_u32(bytes, off + 8)?;
-        let name_rva = read_u32(bytes, off + 12)?;
-        let first_thunk = read_u32(bytes, off + 16)?;
-        if orig_first_thunk == 0
-            && time_date == 0
-            && forwarder == 0
-            && name_rva == 0
-            && first_thunk == 0
-        {
+    // A zeroed IMAGE_IMPORT_DESCRIPTOR terminates the table.
+    for descriptor in descriptors.chunks_exact(20) {
+        if descriptor == [0; 20] {
             break;
         }
-        if name_rva != 0 {
-            if let Some(name_off) = rva_to_file_offset(sections, name_rva) {
-                dlls.push(read_c_string(bytes, name_off)?);
-            }
-        }
-        off += 20;
+        let name_rva = read_u32(descriptor, 12)?;
+        let offset = rva_to_file_offset(sections, name_rva)
+            .ok_or_else(|| format!("could not map import name RVA 0x{name_rva:08X}"))?;
+        dlls.push(read_c_string(bytes, offset)?);
     }
     dlls.sort();
     dlls.dedup();
@@ -422,6 +361,24 @@ mod tests {
                 "xlAutoRemove",
                 "xll_add",
             ]
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_directories() {
+        let mut image = build_synthetic_pe32_plus("test.xll", &["xll_add"]);
+        image[0x200 + 24..0x200 + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            parse_pe_exports_bytes(&image).unwrap_err(),
+            "export name table out of bounds"
+        );
+        let mut image = build_synthetic_pe32_plus("test.xll", &["xll_add"]);
+        let import = 0x80 + 24 + 120;
+        image[import..import + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        image[import + 4..import + 8].copy_from_slice(&500u32.to_le_bytes());
+        assert_eq!(
+            parse_pe_exports_bytes(&image).unwrap_err(),
+            "import directory out of bounds"
         );
     }
 

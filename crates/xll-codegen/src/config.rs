@@ -297,6 +297,28 @@ const fn default_seed() -> u64 {
     42069
 }
 
+/// Explicit exports and generated getters share both namespaces.
+pub(crate) struct ExportNames {
+    pub symbols: BTreeSet<String>,
+    formulas: BTreeSet<String>,
+}
+
+impl ExportNames {
+    pub fn insert(&mut self, excel: &str, symbol: &str) -> Result<(), CodegenError> {
+        if !self.formulas.insert(excel.to_ascii_uppercase()) {
+            return Err(CodegenError::InvalidConfig(format!(
+                "duplicate Excel function name '{excel}'"
+            )));
+        }
+        if !self.symbols.insert(symbol.to_owned()) {
+            return Err(CodegenError::InvalidConfig(format!(
+                "duplicate C export symbol name '{symbol}'"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl XllConfig {
     /// Load and validate `xll.yaml` from disk.
     pub fn load(path: &Path) -> Result<Self, CodegenError> {
@@ -304,9 +326,7 @@ impl XllConfig {
             path: path.to_path_buf(),
             source,
         })?;
-        let cfg: Self = serde_yaml::from_str(&raw)?;
-        cfg.validate()?;
-        Ok(cfg)
+        Self::from_yaml_str(&raw)
     }
 
     /// Parse and validate YAML text directly.
@@ -319,12 +339,7 @@ impl XllConfig {
     /// Resolve the target crate's root directory relative to `config_dir`.
     #[must_use]
     pub fn resolve_target_path(&self, config_dir: &Path) -> PathBuf {
-        let p = Path::new(&self.target.path);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            config_dir.join(p)
-        }
+        config_dir.join(&self.target.path)
     }
 
     /// Deterministic SHA-256 hex digest of the canonical YAML representation.
@@ -336,17 +351,19 @@ impl XllConfig {
 
     /// Validate identifiers, target triple, export uniqueness, and return mode contracts.
     pub fn validate(&self) -> Result<(), CodegenError> {
-        if !is_valid_rust_ident(&self.addin.name) {
-            return Err(CodegenError::InvalidConfig(format!(
-                "addin.name '{}' must be a valid ASCII Rust identifier",
-                self.addin.name
-            )));
-        }
-        if !is_valid_rust_ident(&self.target.crate_name) {
-            return Err(CodegenError::InvalidConfig(format!(
-                "target.crate_name '{}' must be a valid ASCII Rust identifier",
-                self.target.crate_name
-            )));
+        self.validate_names().map(drop)
+    }
+
+    pub(crate) fn validate_names(&self) -> Result<ExportNames, CodegenError> {
+        for (key, name) in [
+            ("addin.name", &self.addin.name),
+            ("target.crate_name", &self.target.crate_name),
+        ] {
+            if !is_valid_rust_ident(name) {
+                return Err(CodegenError::InvalidConfig(format!(
+                    "{key} '{name}' must be a valid ASCII Rust identifier"
+                )));
+            }
         }
         if self.target.package.trim().is_empty() {
             return Err(CodegenError::InvalidConfig(
@@ -365,8 +382,13 @@ impl XllConfig {
             ));
         }
 
-        let mut seen_excel = BTreeSet::new();
-        let mut seen_c = BTreeSet::new();
+        let mut names = ExportNames {
+            formulas: BTreeSet::new(),
+            symbols: crate::LIFECYCLE_EXPORTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
 
         for exp in &self.exports {
             if exp.rust_path.trim().is_empty() {
@@ -382,12 +404,6 @@ impl XllConfig {
                     exp.rust_path
                 )));
             }
-            let excel = self.resolve_excel_name(exp);
-            if !seen_excel.insert(excel.clone()) {
-                return Err(CodegenError::InvalidConfig(format!(
-                    "duplicate Excel function name '{excel}'"
-                )));
-            }
             let c_name = self.resolve_c_name(exp);
             if !is_valid_rust_ident(&c_name) {
                 return Err(CodegenError::InvalidConfig(format!(
@@ -395,11 +411,7 @@ impl XllConfig {
                     exp.rust_path
                 )));
             }
-            if !seen_c.insert(c_name.clone()) {
-                return Err(CodegenError::InvalidConfig(format!(
-                    "duplicate C export symbol name '{c_name}'"
-                )));
-            }
+            names.insert(&self.resolve_excel_name(exp), &c_name)?;
         }
 
         for (adapter_key, adapter) in &self.grid_adapters {
@@ -466,7 +478,7 @@ impl XllConfig {
             }
         }
 
-        Ok(())
+        Ok(names)
     }
 
     /// Compute the full Excel worksheet formula name (with `addin.function_prefix`).

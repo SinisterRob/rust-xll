@@ -269,60 +269,49 @@ impl Default for Xloper12 {
 }
 
 impl Xloper12 {
+    const fn new(xltype: u32, val: Xloper12Val) -> Self {
+        Self { xltype, val }
+    }
+
     /// Create a stack `xltypeNil` value.
     #[must_use]
     pub const fn nil() -> Self {
-        Self {
-            val: Xloper12Val { w: 0 },
-            xltype: XLTYPE_NIL,
-        }
+        Self::new(XLTYPE_NIL, Xloper12Val { w: 0 })
     }
 
     /// Create a stack `xltypeMissing` value.
     #[must_use]
     pub const fn missing() -> Self {
-        Self {
-            val: Xloper12Val { w: 0 },
-            xltype: XLTYPE_MISSING,
-        }
+        Self::new(XLTYPE_MISSING, Xloper12Val { w: 0 })
     }
 
     /// Create a stack `xltypeNum` value.
     #[must_use]
     pub const fn num(value: f64) -> Self {
-        Self {
-            val: Xloper12Val { num: value },
-            xltype: XLTYPE_NUM,
-        }
+        Self::new(XLTYPE_NUM, Xloper12Val { num: value })
     }
 
     /// Create a stack `xltypeInt` value.
     #[must_use]
     pub const fn int(value: i32) -> Self {
-        Self {
-            val: Xloper12Val { w: value },
-            xltype: XLTYPE_INT,
-        }
+        Self::new(XLTYPE_INT, Xloper12Val { w: value })
     }
 
     /// Create a stack `xltypeBool` value.
     #[must_use]
     pub const fn bool(value: bool) -> Self {
-        Self {
-            val: Xloper12Val {
-                xbool: if value { 1 } else { 0 },
+        Self::new(
+            XLTYPE_BOOL,
+            Xloper12Val {
+                xbool: value as i32,
             },
-            xltype: XLTYPE_BOOL,
-        }
+        )
     }
 
     /// Create a stack `xltypeErr` value.
     #[must_use]
     pub const fn err(err: XlErr) -> Self {
-        Self {
-            val: Xloper12Val { err: err.code() },
-            xltype: XLTYPE_ERR,
-        }
+        Self::new(XLTYPE_ERR, Xloper12Val { err: err.code() })
     }
 
     /// Return `xltype` with memory ownership flags stripped.
@@ -389,6 +378,9 @@ impl Xloper12 {
         let rows = arr.rows as usize;
         let cols = arr.columns as usize;
         let count = rows.checked_mul(cols)?;
+        if count > isize::MAX as usize / size_of::<Self>() {
+            return None;
+        }
         let slice = unsafe { core::slice::from_raw_parts(arr.lparray, count) };
         Some((rows, cols, slice))
     }
@@ -423,27 +415,32 @@ pub fn allocation_stats() -> AllocationStats {
     }
 }
 
-/// Allocate a length-prefixed UTF-16 buffer `[len as u16, utf16..., 0u16]`.
-///
-/// Storing a NUL sentinel at `buf[len + 1]` gives exact slice length `len + 2`
-/// during deallocation without external metadata tables.
-pub(crate) fn alloc_xl_string(s: &str) -> Result<*mut Xchar, AbiError> {
-    let utf16: Vec<u16> = s.encode_utf16().collect();
-    if utf16.len() > MAX_XLOPER12_STR_LEN {
-        return Err(AbiError::StringTooLong {
-            len: utf16.len(),
-            max: MAX_XLOPER12_STR_LEN,
-        });
+/// Prefix the UTF-16 payload with its length and append a NUL sentinel.
+fn encode_string(value: &str, limit: usize) -> *mut Xchar {
+    let mut buf = Vec::with_capacity(value.len().min(limit) + 2);
+    buf.push(0);
+    buf.extend(value.encode_utf16().take(limit));
+    // Truncation may split a surrogate pair. Never leave its high half in Excel.
+    if matches!(buf.last(), Some(0xD800..=0xDBFF)) {
+        buf.pop();
     }
-    let len = utf16.len();
-    let mut buf = Vec::with_capacity(len + 2);
-    buf.push(len as u16);
-    buf.extend_from_slice(&utf16);
-    buf.push(0u16);
-    let boxed: Box<[u16]> = buf.into_boxed_slice();
-    let raw = Box::into_raw(boxed).cast::<u16>();
+    buf[0] = (buf.len() - 1) as u16;
+    buf.push(0);
     LIVE_STRINGS.fetch_add(1, Ordering::SeqCst);
-    Ok(raw)
+    Box::into_raw(buf.into_boxed_slice()).cast()
+}
+
+pub(crate) fn alloc_xl_string(s: &str) -> Result<*mut Xchar, AbiError> {
+    if s.len() > MAX_XLOPER12_STR_LEN {
+        let len = s.encode_utf16().count();
+        if len > MAX_XLOPER12_STR_LEN {
+            return Err(AbiError::StringTooLong {
+                len,
+                max: MAX_XLOPER12_STR_LEN,
+            });
+        }
+    }
+    Ok(encode_string(s, MAX_XLOPER12_STR_LEN))
 }
 
 /// Free a string buffer previously allocated by [`alloc_xl_string`].
@@ -460,184 +457,96 @@ pub(crate) unsafe fn free_xl_string(ptr: *mut Xchar) {
     LIVE_STRINGS.fetch_sub(1, Ordering::SeqCst);
 }
 
-/// Recursively free any DLL-owned inner buffers inside `oper`.
-///
-/// # Safety
-/// Every `XLTYPE_STR` and `XLTYPE_MULTI` reachable from `oper` must have been
-/// allocated by [`OwnedXloper12`].
-unsafe fn free_inner_payload(oper: &mut Xloper12) {
-    match oper.base_type() {
-        XLTYPE_STR => {
-            let ptr = unsafe { oper.val.str };
-            if !ptr.is_null() {
-                unsafe { free_xl_string(ptr) };
-                oper.val.str = ptr::null_mut();
-            }
-        }
-        XLTYPE_MULTI => {
-            let arr = unsafe { oper.val.array };
-            if !arr.lparray.is_null() && arr.rows > 0 && arr.columns > 0 {
-                let count = (arr.rows as usize).saturating_mul(arr.columns as usize);
-                let slice_ptr = ptr::slice_from_raw_parts_mut(arr.lparray, count);
-                let mut boxed = unsafe { Box::from_raw(slice_ptr) };
-                for elem in boxed.iter_mut() {
-                    unsafe { free_inner_payload(elem) };
-                }
-                drop(boxed);
-                LIVE_ARRAYS.fetch_sub(1, Ordering::SeqCst);
-                oper.val.array.lparray = ptr::null_mut();
-            }
-        }
-        _ => {}
-    }
-}
-
 /// RAII wrapper for a DLL-constructed `XLOPER12`.
 ///
 /// Use this for temporary arguments passed into `Excel12v`, or transfer
 /// ownership to Excel via [`OwnedXloper12::into_dll_return`].
-pub struct OwnedXloper12 {
-    inner: Xloper12,
-}
+#[repr(transparent)]
+pub struct OwnedXloper12(Xloper12);
 
 impl OwnedXloper12 {
     /// Construct an `xltypeNil` value.
     #[must_use]
     pub const fn nil() -> Self {
-        Self {
-            inner: Xloper12::nil(),
-        }
+        Self(Xloper12::nil())
     }
 
     /// Construct an `xltypeMissing` value.
     #[must_use]
     pub const fn missing() -> Self {
-        Self {
-            inner: Xloper12::missing(),
-        }
+        Self(Xloper12::missing())
     }
 
     /// Construct an `xltypeNum` value.
     #[must_use]
     pub const fn num(value: f64) -> Self {
-        Self {
-            inner: Xloper12::num(value),
-        }
+        Self(Xloper12::num(value))
     }
 
     /// Construct an `xltypeInt` value.
     #[must_use]
     pub const fn int(value: i32) -> Self {
-        Self {
-            inner: Xloper12::int(value),
-        }
+        Self(Xloper12::int(value))
     }
 
     /// Construct an `xltypeBool` value.
     #[must_use]
     pub const fn bool(value: bool) -> Self {
-        Self {
-            inner: Xloper12::bool(value),
-        }
+        Self(Xloper12::bool(value))
     }
 
     /// Construct an `xltypeErr` value.
     #[must_use]
     pub const fn err(err: XlErr) -> Self {
-        Self {
-            inner: Xloper12::err(err),
-        }
+        Self(Xloper12::err(err))
     }
 
     /// Construct an `xltypeStr` value from a UTF-8 string.
     pub fn str(value: &str) -> Result<Self, AbiError> {
-        let ptr = alloc_xl_string(value)?;
-        Ok(Self {
-            inner: Xloper12 {
-                val: Xloper12Val { str: ptr },
-                xltype: XLTYPE_STR,
-            },
-        })
+        Ok(Self::string_buffer(alloc_xl_string(value)?))
+    }
+
+    fn string_buffer(ptr: *mut Xchar) -> Self {
+        Self(Xloper12::new(XLTYPE_STR, Xloper12Val { str: ptr }))
     }
 
     /// Construct an `xltypeStr` truncated cleanly to at most `max_utf16` UTF-16 units.
     #[must_use]
     pub fn str_truncated(value: &str, max_utf16: usize) -> Self {
         let limit = max_utf16.min(MAX_XLOPER12_STR_LEN);
-        let mut units: Vec<u16> = Vec::new();
-        for ch in value.chars() {
-            let mut buf = [0u16; 2];
-            let encoded = ch.encode_utf16(&mut buf);
-            if units.len() + encoded.len() > limit {
-                break;
-            }
-            units.extend_from_slice(encoded);
-        }
-        let len = units.len();
-        let mut buf = Vec::with_capacity(len + 2);
-        buf.push(len as u16);
-        buf.extend_from_slice(&units);
-        buf.push(0u16);
-        let raw = Box::into_raw(buf.into_boxed_slice()).cast::<u16>();
-        LIVE_STRINGS.fetch_add(1, Ordering::SeqCst);
-        Self {
-            inner: Xloper12 {
-                val: Xloper12Val { str: raw },
-                xltype: XLTYPE_STR,
-            },
-        }
+        Self::string_buffer(encode_string(value, limit))
     }
 
     /// Construct a 2D `xltypeMulti` array from row-major elements.
     pub fn multi(rows: usize, cols: usize, elements: Vec<OwnedXloper12>) -> Result<Self, AbiError> {
-        let expected = rows
-            .checked_mul(cols)
-            .ok_or(AbiError::AllocationOverflow { rows, cols })?;
-        if rows == 0 || cols == 0 || expected != elements.len() {
+        if rows == 0
+            || cols == 0
+            || rows.checked_mul(cols) != Some(elements.len())
+            || rows > i32::MAX as usize
+            || cols > i32::MAX as usize
+        {
             return Err(AbiError::AllocationOverflow { rows, cols });
         }
-        let rows_i32 =
-            i32::try_from(rows).map_err(|_| AbiError::AllocationOverflow { rows, cols })?;
-        let cols_i32 =
-            i32::try_from(cols).map_err(|_| AbiError::AllocationOverflow { rows, cols })?;
-
-        let mut raw_elems = Vec::with_capacity(expected);
-        for elem in elements {
-            raw_elems.push(elem.into_raw_inner());
-        }
-        let boxed: Box<[Xloper12]> = raw_elems.into_boxed_slice();
-        let lparray = Box::into_raw(boxed).cast::<Xloper12>();
+        // The transparent wrapper has the exact stride and alignment Excel expects.
+        // Keep ownership in the boxed slice until Drop reconstructs it.
+        let array = Xloper12Array {
+            lparray: Box::into_raw(elements.into_boxed_slice()).cast(),
+            rows: rows as i32,
+            columns: cols as i32,
+        };
         LIVE_ARRAYS.fetch_add(1, Ordering::SeqCst);
-
-        Ok(Self {
-            inner: Xloper12 {
-                val: Xloper12Val {
-                    array: Xloper12Array {
-                        lparray,
-                        rows: rows_i32,
-                        columns: cols_i32,
-                    },
-                },
-                xltype: XLTYPE_MULTI,
-            },
-        })
+        Ok(Self(Xloper12::new(XLTYPE_MULTI, Xloper12Val { array })))
     }
 
     /// Borrow the underlying raw `Xloper12`.
     #[must_use]
     pub const fn as_raw(&self) -> &Xloper12 {
-        &self.inner
+        &self.0
     }
 
     /// Mutably borrow the underlying raw `Xloper12` (for passing pointers to `Excel12v`).
     pub fn as_raw_mut(&mut self) -> &mut Xloper12 {
-        &mut self.inner
-    }
-
-    /// Consume without running `Drop`, returning the raw `Xloper12` (caller takes ownership).
-    fn into_raw_inner(self) -> Xloper12 {
-        let md = core::mem::ManuallyDrop::new(self);
-        md.inner
+        &mut self.0
     }
 
     /// Transfer ownership to Excel as a heap-allocated `LPXLOPER12` flagged with `XLBIT_DLL_FREE`.
@@ -645,18 +554,30 @@ impl OwnedXloper12 {
     /// Excel will pass this pointer back to [`free_dll_xloper`] (via `xlAutoFree12`)
     /// once it finishes copying the return value into the worksheet.
     #[must_use]
-    pub fn into_dll_return(self) -> *mut Xloper12 {
-        let mut raw = self.into_raw_inner();
-        raw.xltype |= XLBIT_DLL_FREE;
-        let ptr = Box::into_raw(Box::new(raw));
+    pub fn into_dll_return(mut self) -> *mut Xloper12 {
+        self.0.xltype |= XLBIT_DLL_FREE;
         LIVE_OPERS.fetch_add(1, Ordering::SeqCst);
-        ptr
+        Box::into_raw(Box::new(self)).cast()
     }
 }
 
 impl Drop for OwnedXloper12 {
     fn drop(&mut self) {
-        unsafe { free_inner_payload(&mut self.inner) };
+        match self.0.base_type() {
+            // SAFETY: these payloads are allocated by string_buffer and multi.
+            // Dropping the original boxed slice runs Drop on every nested cell.
+            XLTYPE_STR => unsafe { free_xl_string(self.0.val.str) },
+            XLTYPE_MULTI => {
+                let array = unsafe { self.0.val.array };
+                if !array.lparray.is_null() && array.rows > 0 && array.columns > 0 {
+                    let len = array.rows as usize * array.columns as usize;
+                    let cells = ptr::slice_from_raw_parts_mut(array.lparray.cast::<Self>(), len);
+                    drop(unsafe { Box::from_raw(cells) });
+                    LIVE_ARRAYS.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -671,8 +592,7 @@ pub unsafe fn free_dll_xloper(px_free: *mut Xloper12) {
     if px_free.is_null() {
         return;
     }
-    let mut boxed = unsafe { Box::from_raw(px_free) };
-    unsafe { free_inner_payload(&mut boxed) };
-    drop(boxed);
+    // SAFETY: into_dll_return transferred this exact Box to the host.
+    drop(unsafe { Box::from_raw(px_free.cast::<OwnedXloper12>()) });
     LIVE_OPERS.fetch_sub(1, Ordering::SeqCst);
 }

@@ -1,9 +1,9 @@
 //! Excel UDF registration (`xlfRegister`), unregistration (`xlfUnregister`),
 //! and add-in lifecycle helpers (`xlAutoOpen`, `xlAutoClose`, `xlAddInManagerInfo12`).
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
-use crate::callback::{excel12v, xl_get_name};
+use crate::callback::{ExcelOwnedXloper12, excel12v, xl_get_name};
 use crate::error::{AbiError, XlErr};
 use crate::handles;
 use crate::xloper::{MAX_WIZARD_STR_LEN, OwnedXloper12, XLF_REGISTER, XLF_UNREGISTER, Xloper12};
@@ -27,10 +27,7 @@ pub struct UdfSpec {
     pub arg_helps: &'static [&'static str],
 }
 
-fn registered_ids() -> &'static Mutex<Vec<f64>> {
-    static IDS: OnceLock<Mutex<Vec<f64>>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(Vec::new()))
-}
+static IDS: Mutex<Vec<f64>> = Mutex::new(Vec::new());
 
 /// Register all `specs` with Excel during `xlAutoOpen`.
 ///
@@ -43,76 +40,61 @@ pub fn register_udfs(specs: &[UdfSpec]) -> Result<usize, AbiError> {
     let mut ids = Vec::with_capacity(specs.len());
 
     for spec in specs {
-        let mut proc_name = OwnedXloper12::str_truncated(spec.c_name, MAX_WIZARD_STR_LEN);
-        let mut type_text = OwnedXloper12::str_truncated(spec.type_text, MAX_WIZARD_STR_LEN);
-        let mut func_text = OwnedXloper12::str_truncated(spec.excel_name, MAX_WIZARD_STR_LEN);
-        let mut arg_text = OwnedXloper12::str_truncated(spec.arg_names, MAX_WIZARD_STR_LEN);
-        let mut macro_type = OwnedXloper12::int(1); // 1 = worksheet function
-        let mut category = OwnedXloper12::str_truncated(spec.category, MAX_WIZARD_STR_LEN);
-        let mut shortcut = OwnedXloper12::missing();
-        let mut help_topic = OwnedXloper12::missing();
-        let mut func_help = OwnedXloper12::str_truncated(spec.function_help, MAX_WIZARD_STR_LEN);
-
-        let mut arg_help_opers: Vec<OwnedXloper12> = spec
-            .arg_helps
-            .iter()
-            .enumerate()
-            .map(|(idx, text)| {
-                if idx + 1 == spec.arg_helps.len() {
-                    let padded = format!("{text}  ");
-                    OwnedXloper12::str_truncated(&padded, MAX_WIZARD_STR_LEN)
-                } else {
-                    OwnedXloper12::str_truncated(text, MAX_WIZARD_STR_LEN)
-                }
-            })
-            .collect();
-
-        let mut arg_refs: Vec<&mut Xloper12> = Vec::with_capacity(10 + arg_help_opers.len());
-        arg_refs.push(xll_name.as_raw_mut());
-        arg_refs.push(proc_name.as_raw_mut());
-        arg_refs.push(type_text.as_raw_mut());
-        arg_refs.push(func_text.as_raw_mut());
-        arg_refs.push(arg_text.as_raw_mut());
-        arg_refs.push(macro_type.as_raw_mut());
-        arg_refs.push(category.as_raw_mut());
-        arg_refs.push(shortcut.as_raw_mut());
-        arg_refs.push(help_topic.as_raw_mut());
-        arg_refs.push(func_help.as_raw_mut());
-        for help_oper in &mut arg_help_opers {
-            arg_refs.push(help_oper.as_raw_mut());
-        }
-
-        let res = excel12v(XLF_REGISTER, &mut arg_refs)?;
-        if let Some(reg_id) = res.as_f64() {
-            ids.push(reg_id);
+        match register_one(xll_name.as_raw_mut(), spec) {
+            Ok(id) => ids.push(id),
+            Err(err) => {
+                unregister(ids);
+                return Err(err);
+            }
         }
     }
+    IDS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(ids);
+    Ok(specs.len())
+}
 
-    let count = ids.len();
-    let mut guard = registered_ids()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.extend(ids);
-    Ok(count)
+fn register_one(name: &mut Xloper12, spec: &UdfSpec) -> Result<f64, AbiError> {
+    let text = |s: &str| OwnedXloper12::str_truncated(s, MAX_WIZARD_STR_LEN);
+    let mut args = vec![
+        text(spec.c_name),
+        text(spec.type_text),
+        text(spec.excel_name),
+        text(spec.arg_names),
+        OwnedXloper12::int(1), // worksheet function
+        text(spec.category),
+        OwnedXloper12::missing(),
+        OwnedXloper12::missing(),
+        text(spec.function_help),
+    ];
+    if let Some((last, rest)) = spec.arg_helps.split_last() {
+        args.extend(rest.iter().map(|s| text(s)));
+        args.push(text(&format!("{last}  ")));
+    }
+    let mut refs = Vec::with_capacity(1 + args.len());
+    refs.push(name);
+    refs.extend(args.iter_mut().map(OwnedXloper12::as_raw_mut));
+    let result = ExcelOwnedXloper12::new(excel12v(XLF_REGISTER, &mut refs)?);
+    result.as_raw().as_f64().ok_or_else(|| {
+        AbiError::DomainError(format!("Excel did not register '{}'", spec.excel_name))
+    })
 }
 
 /// Unregister every function previously registered by [`register_udfs`] and clear the handle store.
 pub fn unregister_all() -> usize {
     handles::clear();
-    let ids: Vec<f64> = {
-        let mut guard = registered_ids()
+    let ids = core::mem::take(
+        &mut *IDS
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        core::mem::take(&mut *guard)
-    };
-    let mut unregistered = 0;
-    for id in ids {
-        let mut id_oper = OwnedXloper12::num(id);
-        if excel12v(XLF_UNREGISTER, &mut [id_oper.as_raw_mut()]).is_ok() {
-            unregistered += 1;
-        }
-    }
-    unregistered
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    unregister(ids)
+}
+
+fn unregister(ids: Vec<f64>) -> usize {
+    ids.into_iter()
+        .filter(|&id| excel12v(XLF_UNREGISTER, &mut [&mut Xloper12::num(id)]).is_ok())
+        .count()
 }
 
 /// Implementation helper for `xlAddInManagerInfo12`.

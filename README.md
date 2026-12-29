@@ -3,128 +3,141 @@
   <img src="https://raw.githubusercontent.com/SinisterRob/rust-xll/main/assets/banner-light.png" alt="rust-xll — Excel XLLs in Rust" width="100%" />
 </picture>
 
-# rust-xll — Rust-to-Excel XLL Toolchain
+# rust-xll — Excel Add-ins in Rust
 
 ## Purpose
 
-`rust-xll` is a config-first transpiler, pure-Rust `XLOPER12` ABI runtime, and cross-compilation CLI for turning unmodified pure-Rust numeric libraries into standalone 64-bit Windows Microsoft Excel `.xll` add-ins.
+`rust-xll` builds native add-ins for 64-bit Windows Excel from existing Rust libraries. Choose the public functions to expose in `xll.yaml`, give them worksheet names, and specify how their results should fill cells. The Rust library needs no Excel-specific code.
 
-Declare the functions, adapters, and return layouts you want exposed in an `xll.yaml` manifest, then generate and build a native add-in from Linux (via `cargo-xwin`) or Windows MSVC—with no Microsoft Excel C SDK, no .NET/Excel-DNA, no Python/PyXLL, and no VBA. Generated add-ins link the MSVC C runtime statically (`+crt-static`) by default, avoiding a `VCRUNTIME140.dll` dependency on target machines.
+In [sample-math](https://github.com/SinisterRob/rust-xll/blob/main/examples/sample-math/src/lib.rs), [`xll.yaml`](https://github.com/SinisterRob/rust-xll/blob/main/examples/sample-math/xll.yaml) maps Rust’s `add` function to `SM.ADD`. In Excel, `=SM.ADD(1.5, 2.25)` returns **3.75**.
 
-The workspace separates the runtime ABI (`xll-abi`, zero external dependencies), AST inspection and wrapper emission (`xll-codegen`), and build/PE32+ verification orchestration (`xll-cli`, binary `rust-xll`).
+Build on Windows with MSVC or cross-compile from Linux with `cargo-xwin`. The generated add-in uses a Rust implementation of Excel’s `XLOPER12` interface and links the MSVC runtime statically by default. It requires no Excel C SDK, .NET, Python, or VBA.
 
 ## API Stability
 
-`rust-xll` is at `v0.1.x`. Core `xll.yaml` configuration sections, `XLOPER12` layout assertions, deterministic code generation, and offline PE32+ export verification are tested in CI. Pre-1.0 minor releases may refine the manifest schema or wrapper APIs; changes are tracked in [`CHANGELOG.md`](https://github.com/SinisterRob/rust-xll/blob/main/CHANGELOG.md).
+`rust-xll` is at `v0.1.x`. The configuration schema and Rust APIs may change in minor releases before 1.0. See the [changelog](https://github.com/SinisterRob/rust-xll/blob/main/CHANGELOG.md) for details.
 
 ## Documentation & Repository
 
-- Source repository: <https://github.com/SinisterRob/rust-xll>
-- API documentation: <https://docs.rs/xll-abi> · <https://docs.rs/xll-codegen> · <https://docs.rs/xll-cli>
-- Release notes: [`CHANGELOG.md`](https://github.com/SinisterRob/rust-xll/blob/main/CHANGELOG.md)
-- Annotated configuration schema: [`config.defaults.yaml`](https://github.com/SinisterRob/rust-xll/blob/main/config.defaults.yaml)
-- Worked fixture config: [`examples/sample-math/xll.yaml`](https://github.com/SinisterRob/rust-xll/blob/main/examples/sample-math/xll.yaml)
-- Actuarial reference config: [`examples/reserving-kernels/xll.yaml`](https://github.com/SinisterRob/rust-xll/blob/main/examples/reserving-kernels/xll.yaml)
+- [Source repository](https://github.com/SinisterRob/rust-xll) and [annotated configuration](https://github.com/SinisterRob/rust-xll/blob/main/config.defaults.yaml)
+- API documentation for [xll-abi](https://docs.rs/xll-abi), [xll-codegen](https://docs.rs/xll-codegen), and [xll-cli](https://docs.rs/xll-cli)
+- [Reserving example](https://github.com/SinisterRob/rust-xll/blob/main/examples/reserving-kernels/xll.yaml) for chain ladder, Mack, and ODP models in [reserving-kernels](https://github.com/SinisterRob/reserving-kernels)
 
 ## Installation
 
-`rust-xll` requires Rust 1.85 or later.
+Use Rust 1.85 or later. Install the `rust-xll` command from crates.io with `cargo install xll-cli`, or run the following from the repository root.
 
-```bash
-cargo install xll-cli
+```sh
+cargo install --locked --path crates/xll-cli
 ```
 
-Or install from a local checkout:
-
-```bash
-cargo install --path crates/xll-cli
-```
-
-When run inside a `rust-xll` checkout (or passed `--xll-abi-path <dir>`), generated wrapper crates reference the local `xll-abi` path. When run from a standalone `cargo install xll-cli`, generated wrapper crates depend on the matching `xll-abi` version from `crates.io`.
-
-For Linux → 64-bit Windows MSVC cross-compilation, also install:
-
-```bash
-rustup target add x86_64-pc-windows-msvc
-cargo install --locked cargo-xwin
-# Requires `clang` and `lld` on PATH.
-```
+The CLI looks for a local `xll-abi` checkout and otherwise uses the matching crates.io version. Pass `--xll-abi-path` to select a specific checkout.
 
 ## Getting Started
 
-### Inspect & Dry-Run
+Run these examples from the repository root. Inspection and generation work without Windows or Excel.
 
-Preview discovered Rust items and exported Excel UDFs, then emit a wrapper crate and reproducible manifest without compiling for Windows:
-
-```bash
-rust-xll inspect --config examples/sample-math/xll.yaml
-rust-xll build --config examples/sample-math/xll.yaml --dry-run
+```sh
+rust-xll inspect -c examples/sample-math/xll.yaml
+rust-xll build -c examples/sample-math/xll.yaml --dry-run -o outputs/preview
 ```
 
-### Build a 64-bit Windows `.xll`
+The sample defines six exports. Four getters for `SeriesStats` bring the total to ten worksheet functions. The dry run writes the wrapper crate to `outputs/preview/generated/`, alongside `config.snapshot.yaml` and `manifest.json`.
 
-```bash
-rust-xll build \
-  --config examples/sample-math/xll.yaml \
-  --cargo-target-dir target/xwin-cache
+### Build and verify the add-in
+
+On **Windows** with the MSVC toolchain, change `build.backend` in the sample configuration to `"cargo"`.
+
+On **Linux**, keep `"cargo-xwin"`, make sure `clang` and `lld` are on your path, and install the cross-compilation tools.
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
 ```
 
-On Windows with native MSVC tools, set `build.backend: "cargo"` in `xll.yaml`. The build produces `<output>/<name>.xll`, `config.snapshot.yaml`, `generated/`, and `manifest.json` containing config, lockfile, git, and binary SHA-256 checksums plus the full UDF catalog.
+The build verifies the add-in automatically. Run `verify` to repeat the check offline after copying the files.
 
-### Verify an `.xll` Offline
-
-```bash
-rust-xll verify outputs/<run>/sample_math.xll \
-  --manifest outputs/<run>/manifest.json
+```sh
+rust-xll build -c examples/sample-math/xll.yaml -o outputs/math
+rust-xll verify outputs/math/sample_math.xll --manifest outputs/math/manifest.json
 ```
 
-### Scaffold a New Config
+Reuse the same output directory to let Cargo skip unchanged wrapper files. Use `--cargo-target-dir` to share compiled dependencies across output directories.
 
-```bash
+For larger libraries, `build` also saves the wrapper in `.rust-xll-cache.json` in the output directory. It checks the source contents, configuration, dependency paths, and CLI binary before reuse. Delete the file to force a fresh inspection. Each compiled build still runs Cargo and verifies the add-in.
+
+### Try the worksheet functions
+
+In 64-bit Windows Excel, open **File → Options → Add-ins**. Under **Manage**, select **Excel Add-ins → Go → Browse** and choose `outputs/math/sample_math.xll`. Load only add-ins you trust and follow your organization’s signing and trusted location policies.
+
+Enter `2`, `4`, and `6` in cells A1 through A3. Try the following formulas in separate cells with room for the results to spill.
+
+| Formula | Result |
+| --- | --- |
+| `=SM.ADD(1.5, 2.25)` | `3.75` |
+| `=SM.SAFE_DIV(10, 0)` | `#VALUE!` from the Rust domain error |
+| `=SM.SCALE_VEC(A1:A3, 2)` | One row containing `4`, `8`, and `12` |
+| `=SM.SUMMARIZE_KV(A1:A3)` | Two columns pairing count, sum, and mean with `3`, `12`, and `4` |
+
+To reuse a result, enter `=SM.SUMMARIZE(A1:A3)` in B1. It returns a handle such as `sm#1`. Then `=SM.SUMMARIZE.MEAN(B1)` returns `4` and `=SM.SUMMARIZE.CUMSUM(B1)` spills `2`, `6`, and `12` down a column. Closing the add-in clears the handles.
+
+### Configure your own library
+
+From your library root, create a starter file and replace `replace_with_pub_fn` with a public function path relative to the crate root.
+
+```sh
 rust-xll init --package my-crate --crate-name my_crate --target-path .
 ```
 
-### Load in 64-bit Windows Excel
+For a library that defines `add`, the following entry names the worksheet function `ADD`. Setting `addin.function_prefix` to `"SM."` produces the sample name `SM.ADD`.
 
-1. Copy `<name>.xll` to a Windows machine running 64-bit Microsoft Excel.
-2. If downloaded over the network, right-click the file → **Properties** → **Unblock** (or place it in an Excel Trusted Location; sign with Authenticode for enterprise distribution).
-3. Open **File → Options → Add-ins → Manage: Excel Add-ins → Go → Browse** and select the `.xll`.
+```yaml
+exports:
+  - rust_path: add
+    excel_name: ADD
+```
+
+Relative paths in `target.path` start at the configuration file’s directory. The inspector follows module declarations from `src/lib.rs` without expanding macros. Compile the wrapper to confirm that it links.
 
 ## Where to start in the source
 
-| Task | Entry point |
+| Crate | Responsibility |
 | --- | --- |
-| Configure a target crate and Excel exports | [`config.defaults.yaml`](https://github.com/SinisterRob/rust-xll/blob/main/config.defaults.yaml) |
-| Inspect `XLOPER12` layout, callbacks, handles, and marshalling | [`crates/xll-abi/src/lib.rs`](https://github.com/SinisterRob/rust-xll/blob/main/crates/xll-abi/src/lib.rs) |
-| Customize AST discovery or generated wrapper code | [`crates/xll-codegen/src/lib.rs`](https://github.com/SinisterRob/rust-xll/blob/main/crates/xll-codegen/src/lib.rs) |
-| Follow build orchestration, manifests, or PE32+ verification | [`crates/xll-cli/src/main.rs`](https://github.com/SinisterRob/rust-xll/blob/main/crates/xll-cli/src/main.rs) |
-| Study a minimal end-to-end fixture | [`examples/sample-math/xll.yaml`](https://github.com/SinisterRob/rust-xll/blob/main/examples/sample-math/xll.yaml) |
-| Study a larger unmodified library mapping | [`examples/reserving-kernels/xll.yaml`](https://github.com/SinisterRob/rust-xll/blob/main/examples/reserving-kernels/xll.yaml) |
+| [xll-abi](https://github.com/SinisterRob/rust-xll/tree/main/crates/xll-abi/src) | Excel callbacks, registration, memory ownership, cell conversion, and handles. No external dependencies. |
+| [xll-codegen](https://github.com/SinisterRob/rust-xll/tree/main/crates/xll-codegen/src) | Configuration, Rust signatures, type mapping, and wrapper generation. |
+| [xll-cli](https://github.com/SinisterRob/rust-xll/tree/main/crates/xll-cli/src) | The `init`, `inspect`, `build`, and `verify` commands, build manifests, and Windows binary checks. |
 
-## Crates & CLI
+## Mapping Rust values to Excel
 
-| Component | Scope |
+Scalars map to individual cells. A numeric slice can take a row or column, and returned vectors spill vertically by default. Grid adapters map rectangular ranges to matrix types. Enum adapters map text labels to variants, and struct adapters expand a configuration struct into positional arguments.
+
+For a returned struct, select public fields with `fields` and choose a `return_mode`.
+
+| Mode | Worksheet result |
 | --- | --- |
-| `xll-abi` | Pure-Rust 64-bit `#[repr(C)]` `XLOPER12` runtime (`sizeof == 32`, `align == 8`), lazy `MdCallBack12` resolution (`GetModuleHandleW` / `GetProcAddress`), offline mock callback hook, leak-tracked `xlAutoFree12` reclamation, scalar/1D/`Grid2D`/dynamic-array marshalling, thread-safe opaque handles cleared on `xlAutoClose`, and panic-safe `catch_udf` boundary (`panic = "unwind"`) |
-| `xll-codegen` | Stable-Rust `syn` AST inspector (public functions, structs, type aliases, cleaned doc comments), declarative `grid_adapters`, `enum_adapters`, and `struct_adapters`, five struct return modes (`auto`, `table`, `key_value`, `field`, `handle` with companion `<FUNC>.<FIELD>` getters), and deterministic emission of `Cargo.toml`, `build.rs`, `exports.def`, `src/lib.rs`, and `xll_metadata.json` |
-| `xll-cli` (`rust-xll`) | `build` (codegen → compile → rename → PE32+ verify → manifest), `inspect` (preview discovered symbols and UDFs), `verify` (offline PE32+ AMD64 DLL, import table, lifecycle, and UDF export check), and `init` (starter `xll.yaml` generator) |
+| `auto` | A table if the selection contains vectors, otherwise key-value pairs |
+| `table` | One column per vector, with optional headers and blank padding for shorter columns. Scalar-only selections use key-value pairs. |
+| `key_value` | One row per scalar field, with the field name in the first column |
+| `field` | The single field specified by `field` |
+| `handle` | An object token and a separate getter function for each selected field |
 
 ## Verification & Determinism
 
-- **ABI layout & ownership**: compile-time assertions verify 64-bit `XLOPER12` size (`32`), alignment (`8`), and field offsets against Microsoft `XLCALL.H`. Native Linux E2E tests exercise generated wrapper UDFs against the offline mock `MdCallBack12` hook and assert balanced allocation counts after `xlAutoFree12` / `xlAutoClose`.
-- **Deterministic generation & provenance**: wrapper emission is sorted and byte-for-byte deterministic. Every build writes `config.snapshot.yaml` and `manifest.json` recording tool/target git SHAs, canonical config SHA-256, lockfile SHA-256s, configured seed, and output `.xll` SHA-256.
-- **Offline PE32+ verification**: `rust-xll verify` parses the emitted binary in pure Rust to confirm AMD64 machine (`0x8664`), `IMAGE_FILE_DLL`, PE32+ magic (`0x020B`), import table DLLs, all five mandatory Excel lifecycle exports (`xlAutoOpen`, `xlAutoClose`, `xlAutoRemove`, `xlAutoFree12`, `xlAddInManagerInfo12`), and every expected UDF symbol.
-- **Cross-platform path hygiene**: generated `Cargo.toml` paths normalize Windows extended-length verbatim prefixes (`\\?\`, `\\?\UNC\`) before TOML emission.
-- **Live Excel host testing**: automated CI runs Linux unit/native-wrapper tests and a native Windows MSVC build plus offline PE32+ verification. Interactive testing inside desktop 64-bit Microsoft Excel (add-in loading, repeated recalculation, and runtime error handling) is a manual verification step and is not automated in CI.
+The runtime checks the 64-bit `XLOPER12` layout at compile time. Tests exercise registration through a mock Excel callback, call generated functions directly, and check that freeing their results balances allocation counts.
+
+For the same inputs and dependency paths, wrapper generation is deterministic. The manifest records the build time, seed, configuration digest, available Git revisions and lockfile digests, and the compiled file’s SHA-256 when present.
+
+`verify` checks the AMD64 DLL headers and five Excel lifecycle exports, and reports imported DLLs. With `--manifest`, it also checks every expected function name. It does not compare the binary’s SHA-256. Loading and recalculating in desktop Excel remain manual tests.
 
 ## Running the Tests
 
-```bash
+```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run -p xll-cli -- build --config examples/sample-math/xll.yaml --dry-run --output outputs/ci-dry-run
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
+
+The sample library is self-contained. The actuarial integration test also runs when the [reserving configuration](https://github.com/SinisterRob/rust-xll/blob/main/examples/reserving-kernels/xll.yaml) points to a local checkout of `reserving-kernels`.
 
 ## License
 
@@ -132,4 +145,4 @@ Dual-licensed under [MIT](https://github.com/SinisterRob/rust-xll/blob/main/LICE
 
 ## Contributions
 
-Bug reports, numerical parity checks, and feature requests are welcome via GitHub issues. External code pull requests are not being accepted at this stage.
+[GitHub issues](https://github.com/SinisterRob/rust-xll/issues) are open for bug reports, numerical parity checks, and feature requests. External code pull requests are currently closed.

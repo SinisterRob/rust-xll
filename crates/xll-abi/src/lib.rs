@@ -8,6 +8,13 @@
 //!   dynamic array spill tables, and panic-safe UDF execution ([`convert`]).
 //! * Thread-safe opaque object handle storage ([`handles`]).
 //! * `xlfRegister` / `xlfUnregister` / `xlAddInManagerInfo12` lifecycle helpers ([`register`]).
+//!
+//! # Raw Excel values
+//!
+//! Treat raw pointers and [`Xloper12`] values as borrowed from the host. A
+//! non-null argument must point to a live value whose tag matches its payload.
+//! String and array buffers must remain valid for every read. Copying the raw
+//! struct does not copy those buffers. Keep the owner alive until the last use.
 
 pub mod callback;
 pub mod convert;
@@ -181,7 +188,95 @@ mod tests {
     }
 
     #[test]
+    fn utf16_limits_preserve_complete_characters_and_free_nested_buffers() {
+        let _guard = alloc_test_lock();
+        let before = allocation_stats();
+        let a = OwnedXloper12::str_truncated("A𝄞Z", 2);
+        let b = OwnedXloper12::str_truncated("A𝄞Z", 3);
+        let nested = OwnedXloper12::multi(1, 2, vec![a, b]).unwrap();
+        let (_, _, cells) = nested.as_raw().as_multi().unwrap();
+        assert_eq!(cells[0].as_string().as_deref(), Some("A"));
+        assert_eq!(cells[1].as_string().as_deref(), Some("A𝄞"));
+        let outer = OwnedXloper12::multi(1, 1, vec![nested])
+            .unwrap()
+            .into_dll_return();
+        unsafe { free_dll_xloper(outer) };
+        assert!(OwnedXloper12::multi(2, 1, vec![OwnedXloper12::str("x").unwrap()]).is_err());
+        assert!(matches!(
+            OwnedXloper12::str(&"𝄞".repeat(16384)),
+            Err(AbiError::StringTooLong { len: 32768, .. })
+        ));
+        assert_eq!(allocation_stats(), before);
+    }
+
+    #[test]
+    fn ranges_preserve_numeric_bits_and_report_the_first_invalid_cell() {
+        let _guard = alloc_test_lock();
+        let numbers = [
+            -0.0,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let cells = numbers.map(OwnedXloper12::num).into_iter().collect();
+        let column = convert::to_xloper_column_table(None, vec![cells]).unwrap();
+        let grid = convert::from_xloper_grid2d(column.as_raw(), "x", BlankPolicy::Error).unwrap();
+        assert_eq!((grid.rows, grid.cols), (numbers.len(), 1));
+        assert!(
+            grid.data
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(numbers.map(f64::to_bits))
+        );
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(
+                convert::from_xloper_f64(&Xloper12::num(value), "x"),
+                Err(AbiError::NotFinite { arg: "x" })
+            );
+        }
+        let mixed = OwnedXloper12::multi(
+            2,
+            2,
+            vec![
+                OwnedXloper12::int(1),
+                OwnedXloper12::bool(false),
+                OwnedXloper12::nil(),
+                OwnedXloper12::err(XlErr::Na),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            convert::from_xloper_grid2d(mixed.as_raw(), "x", BlankPolicy::Error),
+            Err(AbiError::BlankCellNotAllowed {
+                arg: "x",
+                row: 1,
+                col: 0
+            })
+        );
+    }
+
+    #[test]
+    fn ragged_columns_preserve_order_and_pad_with_nil() {
+        let _guard = alloc_test_lock();
+        let table = convert::to_xloper_column_table(
+            None,
+            vec![
+                vec![OwnedXloper12::num(1.0), OwnedXloper12::num(2.0)],
+                vec![OwnedXloper12::num(3.0)],
+            ],
+        )
+        .unwrap();
+        let (rows, cols, cells) = table.as_raw().as_multi().unwrap();
+        assert_eq!((rows, cols), (2, 2));
+        assert_eq!(cells[3].base_type(), xloper::XLTYPE_NIL);
+        let grid = convert::from_xloper_grid2d(table.as_raw(), "grid", BlankPolicy::Zero).unwrap();
+        assert_eq!(grid.data, [1.0, 3.0, 2.0, 0.0]);
+    }
+
+    #[test]
     fn handle_store_roundtrip_and_type_check() {
+        let _guard = alloc_test_lock();
         let h = handles::insert("rk", vec![1.0_f64, 2.0, 3.0]);
         assert!(h.starts_with("rk#"));
         let val = handles::get::<Vec<f64>>(&h, "Vec<f64>").expect("get");
@@ -198,6 +293,7 @@ mod tests {
         registered: Vec<(String, String, String, String, Vec<String>)>,
         unregistered: Vec<f64>,
         freed_count: usize,
+        reject: Option<usize>,
     }
 
     fn mock_log() -> &'static Mutex<MockLog> {
@@ -247,7 +343,11 @@ mod tests {
                     .push((get_s(1), get_s(2), get_s(3), get_s(4), arg_helps));
                 let id = log.registered.len() as f64;
                 unsafe {
-                    *res = Xloper12::num(id);
+                    *res = if log.reject == Some(log.registered.len()) {
+                        Xloper12::err(XlErr::Value)
+                    } else {
+                        Xloper12::num(id)
+                    };
                 }
                 XLRET_SUCCESS
             }
@@ -297,6 +397,18 @@ mod tests {
         assert_eq!(log.registered[0].4, vec!["Left operand", "Right operand  "]);
         assert_eq!(log.unregistered, vec![1.0]);
         assert_eq!(log.freed_count, 1);
+        drop(log);
+
+        let before = allocation_stats();
+        mock_log().lock().unwrap().reject = Some(3);
+        set_mock_callback(Some(mock_excel12));
+        assert!(register_udfs(&[specs[0].clone(), specs[0].clone()]).is_err());
+        assert_eq!(unregister_all(), 0);
+        set_mock_callback(None);
+        let log = mock_log().lock().unwrap();
+        assert_eq!(log.unregistered, vec![1.0, 2.0]);
+        assert_eq!(log.freed_count, 2);
+        assert_eq!(allocation_stats(), before);
     }
 
     #[test]
@@ -333,6 +445,19 @@ mod tests {
             convert::from_xloper_option(&num, "opt", convert::from_xloper_f64).expect("opt"),
             Some(42.0)
         );
+        let limit = -(i64::MIN as f64);
+        for n in [limit, -limit - 2048.0] {
+            assert!(matches!(
+                convert::from_xloper_i64(&Xloper12::num(n), "x"),
+                Err(AbiError::IntegerOutOfRange { .. })
+            ));
+        }
+        for n in [-limit, limit - 1024.0] {
+            assert_eq!(
+                convert::from_xloper_i64(&Xloper12::num(n), "x").unwrap() as f64,
+                n
+            );
+        }
         let frac = Xloper12::num(1.5);
         assert!(convert::from_xloper_usize(&frac, "n").is_err());
 

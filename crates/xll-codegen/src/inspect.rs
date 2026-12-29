@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use syn::{Attribute, Expr, FnArg, Item, Lit, Meta, Pat, ReturnType, Type, Visibility};
 
@@ -76,9 +76,18 @@ pub struct CrateIndex {
 impl CrateIndex {
     /// Inspect a Rust library crate rooted at `crate_root` (expects `src/lib.rs`).
     pub fn inspect_crate(crate_root: &Path) -> Result<Self, CodegenError> {
-        let lib_rs = crate_root.join("src").join("lib.rs");
+        Self::inspect_with_sources(crate_root, |_, _| {})
+    }
+
+    /// Inspect the crate, reporting the exact text parsed for each file and
+    /// absent module candidates that could change resolution if created.
+    pub fn inspect_with_sources(
+        crate_root: &Path,
+        mut observe: impl FnMut(&Path, Option<&str>),
+    ) -> Result<Self, CodegenError> {
+        let lib_rs = crate_root.join("src/lib.rs");
         let mut index = Self::default();
-        index.visit_file(&lib_rs, "", true)?;
+        index.visit_file(&lib_rs, "", true, &mut observe)?;
         Ok(index)
     }
 
@@ -132,11 +141,13 @@ impl CrateIndex {
         file_path: &Path,
         module_path: &str,
         is_mod_root: bool,
+        observe: &mut dyn FnMut(&Path, Option<&str>),
     ) -> Result<(), CodegenError> {
         let src = fs::read_to_string(file_path).map_err(|source| CodegenError::Io {
             path: file_path.to_path_buf(),
             source,
         })?;
+        observe(file_path, Some(&src));
         let parsed = syn::parse_file(&src).map_err(|err| CodegenError::SynParse {
             path: file_path.to_path_buf(),
             message: err.to_string(),
@@ -146,81 +157,43 @@ impl CrateIndex {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        self.visit_items(
-            &parsed.items,
-            parent_dir,
-            mod_stem,
-            module_path,
-            is_mod_root,
-        )
+        let module_dir = if is_mod_root {
+            parent_dir.to_owned()
+        } else {
+            parent_dir.join(mod_stem)
+        };
+        self.visit_items(&parsed.items, parent_dir, &module_dir, module_path, observe)
     }
 
     fn visit_items(
         &mut self,
         items: &[Item],
         parent_dir: &Path,
-        mod_stem: &str,
+        module_dir: &Path,
         module_path: &str,
-        is_mod_root: bool,
+        observe: &mut dyn FnMut(&Path, Option<&str>),
     ) -> Result<(), CodegenError> {
         for item in items {
             match item {
-                Item::Fn(item_fn)
-                    if is_public(&item_fn.vis) && item_fn.sig.generics.params.is_empty() =>
-                {
-                    let fn_name = item_fn.sig.ident.to_string();
-                    let rust_path = join_path(module_path, &fn_name);
-                    let params = extract_params(item_fn.sig.inputs.iter());
-                    let return_type = match &item_fn.sig.output {
-                        ReturnType::Default => None,
-                        ReturnType::Type(_, ty) => Some((**ty).clone()),
-                    };
-                    let (doc_summary, doc_full) = extract_docs(&item_fn.attrs);
-                    self.functions.insert(
-                        rust_path.clone(),
-                        InspectedFn {
-                            rust_path,
-                            module_path: module_path.to_string(),
-                            params,
-                            return_type,
-                            doc_summary,
-                            doc_full,
-                        },
-                    );
+                Item::Fn(f) if is_public(&f.vis) => {
+                    self.record_function(module_path, None, &f.sig, &f.attrs);
                 }
-                Item::Impl(item_impl) if item_impl.trait_.is_none() => {
-                    if let Type::Path(tp) = &*item_impl.self_ty {
-                        if let Some(seg) = tp.path.segments.last() {
-                            let struct_name = seg.ident.to_string();
-                            for impl_item in &item_impl.items {
-                                if let syn::ImplItem::Fn(method) = impl_item {
-                                    if !is_public(&method.vis)
-                                        || !method.sig.generics.params.is_empty()
-                                        || method.sig.receiver().is_some()
-                                    {
-                                        continue;
-                                    }
-                                    let method_name = method.sig.ident.to_string();
-                                    let qualified = format!("{struct_name}::{method_name}");
-                                    let rust_path = join_path(module_path, &qualified);
-                                    let params = extract_params(method.sig.inputs.iter());
-                                    let return_type = match &method.sig.output {
-                                        ReturnType::Default => None,
-                                        ReturnType::Type(_, ty) => Some((**ty).clone()),
-                                    };
-                                    let (doc_summary, doc_full) = extract_docs(&method.attrs);
-                                    self.functions.insert(
-                                        rust_path.clone(),
-                                        InspectedFn {
-                                            rust_path,
-                                            module_path: module_path.to_string(),
-                                            params,
-                                            return_type,
-                                            doc_summary,
-                                            doc_full,
-                                        },
-                                    );
-                                }
+                Item::Impl(block) if block.trait_.is_none() => {
+                    let Type::Path(ty) = &*block.self_ty else {
+                        continue;
+                    };
+                    let Some(owner) = ty.path.segments.last() else {
+                        continue;
+                    };
+                    for item in &block.items {
+                        if let syn::ImplItem::Fn(method) = item {
+                            if is_public(&method.vis) && method.sig.receiver().is_none() {
+                                self.record_function(
+                                    module_path,
+                                    Some(&owner.ident),
+                                    &method.sig,
+                                    &method.attrs,
+                                );
                             }
                         }
                     }
@@ -258,14 +231,8 @@ impl CrateIndex {
                     }
                 }
                 Item::Type(item_type) if is_public(&item_type.vis) => {
-                    if let Type::Path(tp) = &*item_type.ty {
-                        let target = tp
-                            .path
-                            .segments
-                            .iter()
-                            .map(|s| s.ident.to_string())
-                            .collect::<Vec<_>>()
-                            .join("::");
+                    if matches!(&*item_type.ty, Type::Path(_)) {
+                        let target = crate::types::render_type(&item_type.ty);
                         let alias_ident = item_type.ident.to_string();
                         let scoped = join_path(module_path, &alias_ident);
                         self.type_aliases.insert(scoped, target.clone());
@@ -278,24 +245,67 @@ impl CrateIndex {
                     }
                     let sub_name = item_mod.ident.to_string();
                     let sub_path = join_path(module_path, &sub_name);
+                    let child_dir = module_dir.join(&sub_name);
                     if let Some((_, inline_items)) = &item_mod.content {
-                        self.visit_items(inline_items, parent_dir, &sub_name, &sub_path, false)?;
-                    } else if let Some(child_file) = resolve_mod_file(
-                        parent_dir,
-                        mod_stem,
-                        &sub_name,
-                        is_mod_root,
-                        &item_mod.attrs,
-                    ) {
-                        let child_is_mod_root =
-                            child_file.file_name().and_then(|n| n.to_str()) == Some("mod.rs");
-                        self.visit_file(&child_file, &sub_path, child_is_mod_root)?;
+                        self.visit_items(inline_items, &child_dir, &child_dir, &sub_path, observe)?;
+                    } else {
+                        let explicit = string_attrs(&item_mod.attrs, "path").next();
+                        let file = if let Some(path) = &explicit {
+                            parent_dir.join(path)
+                        } else {
+                            let direct = module_dir.join(format!("{sub_name}.rs"));
+                            if direct.is_file() {
+                                direct
+                            } else {
+                                observe(&direct, None);
+                                child_dir.join("mod.rs")
+                            }
+                        };
+                        if file.is_file() {
+                            let root = explicit.is_some() || file.ends_with("mod.rs");
+                            self.visit_file(&file, &sub_path, root, observe)?;
+                        } else {
+                            observe(&file, None);
+                        }
                     }
                 }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    fn record_function(
+        &mut self,
+        module: &str,
+        owner: Option<&syn::Ident>,
+        sig: &syn::Signature,
+        attrs: &[Attribute],
+    ) {
+        if !sig.generics.params.is_empty() {
+            return;
+        }
+        let name = match owner {
+            Some(ty) => format!("{ty}::{}", sig.ident),
+            None => sig.ident.to_string(),
+        };
+        let rust_path = join_path(module, &name);
+        let (doc_summary, doc_full) = extract_docs(attrs);
+        let return_type = match &sig.output {
+            ReturnType::Default => None,
+            ReturnType::Type(_, ty) => Some((**ty).clone()),
+        };
+        self.functions.insert(
+            rust_path.clone(),
+            InspectedFn {
+                rust_path,
+                module_path: module.to_owned(),
+                params: extract_params(sig.inputs.iter()),
+                return_type,
+                doc_summary,
+                doc_full,
+            },
+        );
     }
 }
 
@@ -319,49 +329,22 @@ fn is_cfg_test(attrs: &[Attribute]) -> bool {
     })
 }
 
-fn extract_path_attr(attrs: &[Attribute]) -> Option<String> {
-    for attr in attrs {
-        if !attr.path().is_ident("path") {
-            continue;
-        }
-        if let Meta::NameValue(nv) = &attr.meta {
-            if let Expr::Lit(expr_lit) = &nv.value {
-                if let Lit::Str(s) = &expr_lit.lit {
-                    return Some(s.value());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn resolve_mod_file(
-    parent_dir: &Path,
-    mod_stem: &str,
-    sub_name: &str,
-    is_mod_root: bool,
-    attrs: &[Attribute],
-) -> Option<PathBuf> {
-    if let Some(explicit) = extract_path_attr(attrs) {
-        let candidate = parent_dir.join(explicit);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    let search_base = if is_mod_root {
-        parent_dir.to_path_buf()
-    } else {
-        parent_dir.join(mod_stem)
-    };
-    let direct = search_base.join(format!("{sub_name}.rs"));
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let nested = search_base.join(sub_name).join("mod.rs");
-    if nested.is_file() {
-        return Some(nested);
-    }
-    None
+fn string_attrs<'a>(
+    attrs: &'a [Attribute],
+    name: &'static str,
+) -> impl Iterator<Item = String> + 'a {
+    attrs.iter().filter_map(move |attr| {
+        let Meta::NameValue(nv) = &attr.meta else {
+            return None;
+        };
+        let Expr::Lit(expr) = &nv.value else {
+            return None;
+        };
+        let Lit::Str(value) = &expr.lit else {
+            return None;
+        };
+        nv.path.is_ident(name).then(|| value.value())
+    })
 }
 
 fn join_path(prefix: &str, name: &str) -> String {
@@ -390,41 +373,22 @@ fn extract_params<'a>(inputs: impl Iterator<Item = &'a FnArg>) -> Vec<FnParam> {
 }
 
 fn extract_docs(attrs: &[Attribute]) -> (String, String) {
-    let mut lines = Vec::new();
-    for attr in attrs {
-        if !attr.path().is_ident("doc") {
-            continue;
-        }
-        if let Meta::NameValue(nv) = &attr.meta {
-            if let Expr::Lit(expr_lit) = &nv.value {
-                if let Lit::Str(s) = &expr_lit.lit {
-                    lines.push(s.value().trim().to_string());
-                }
-            }
-        }
-    }
+    let lines: Vec<_> = string_attrs(attrs, "doc")
+        .map(|line| line.trim().to_owned())
+        .collect();
     let full = lines.join("\n");
-    let mut paragraph = Vec::new();
-    for line in &lines {
-        if line.is_empty() {
-            if !paragraph.is_empty() {
-                break;
-            }
-            continue;
-        }
-        paragraph.push(line.as_str());
-    }
-    let summary = clean_markdown_inline(&paragraph.join(" "));
+    let paragraph = lines
+        .iter()
+        .skip_while(|s| s.is_empty())
+        .take_while(|s| !s.is_empty())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let summary = clean_markdown_inline(&paragraph);
     (summary, full)
 }
 
 fn clean_markdown_inline(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch == '`' || ch == '[' || ch == ']' {
-            continue;
-        }
-        out.push(ch);
-    }
+    let out = text.replace(['`', '[', ']'], "");
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }

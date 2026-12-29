@@ -68,21 +68,19 @@ pub fn scale_vec(values: &[f64], factor: Option<f64>) -> Vec<f64> {
 
 /// Sum finite cells along each row of a 2D matrix (`NaN` cells are ignored).
 pub fn row_sums(mat: &MatrixView<'_>) -> Result<Vec<f64>, MathError> {
-    if mat.rows == 0 || mat.cols == 0 || mat.data.len() != mat.rows * mat.cols {
+    if mat.rows == 0 || mat.cols == 0 || mat.rows.checked_mul(mat.cols) != Some(mat.data.len()) {
         return Err(MathError::InvalidShape);
     }
-    let mut out = Vec::with_capacity(mat.rows);
-    for r in 0..mat.rows {
-        let mut acc = 0.0;
-        for c in 0..mat.cols {
-            let v = mat.data[r * mat.cols + c];
-            if v.is_finite() {
-                acc += v;
-            }
-        }
-        out.push(acc);
-    }
-    Ok(out)
+    Ok(mat
+        .data
+        .chunks_exact(mat.cols)
+        .map(|row| {
+            row.iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(0.0, |sum, v| sum + v)
+        })
+        .collect())
 }
 
 /// Compute count, sum, mean, and prefix sums over a 1D slice.
@@ -109,4 +107,26 @@ pub fn summarize(values: &[f64]) -> Result<SeriesStats, MathError> {
         mean: sum / (count as f64),
         cumsum,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_sums_rejects_overflow_and_ignores_nonfinite_values() {
+        let mat = MatrixView {
+            rows: 2,
+            cols: 2,
+            data: &[1.0, f64::NAN, f64::INFINITY, -2.0],
+        };
+        assert_eq!(row_sums(&mat), Ok(vec![1.0, -2.0]));
+        assert_eq!(
+            row_sums(&MatrixView {
+                rows: usize::MAX,
+                ..mat
+            }),
+            Err(MathError::InvalidShape)
+        );
+    }
 }

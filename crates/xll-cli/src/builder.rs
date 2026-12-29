@@ -5,166 +5,158 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use xll_codegen::{
-    AbiDependency, BuildBackend, BuildProfile, XllConfig, transpile_from_config_with_abi,
+    AbiDependency, BuildBackend, BuildProfile, CrateIndex, XllConfig,
+    generate_wrapper_crate_with_abi,
 };
 
-use crate::error::CliError;
+use crate::cache::{Sources, Wrapper};
+use crate::error::{CliError, io_at};
 use crate::manifest::{BuildManifest, create_manifest};
 use crate::pe_verify::verify_xll_binary;
 
 /// Options controlling a `rust-xll build` invocation.
-#[derive(Debug, Clone)]
+#[derive(Debug, clap::Args)]
 pub struct BuildOptions {
-    /// Path to `xll.yaml`.
-    pub config_path: PathBuf,
-    /// Output directory for `.xll`, `manifest.json`, and `config.snapshot.yaml`.
-    pub output_dir: PathBuf,
-    /// Optional explicit path to `crates/xll-abi`.
+    /// Path to `xll.yaml` configuration file.
+    #[arg(short, long)]
+    pub config: PathBuf,
+    /// Output directory (defaults to `./outputs/YYYYMMDD_HHMMSS/`).
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    /// Optional override path to the `xll-abi` runtime crate.
+    #[arg(long)]
     pub xll_abi_path: Option<PathBuf>,
-    /// Optional shared Cargo target directory (speeds up repeated builds).
+    /// Optional shared Cargo target directory to reuse build artifacts across runs.
+    #[arg(long)]
     pub cargo_target_dir: Option<PathBuf>,
-    /// Validate and generate plan/files without invoking the Windows cross-compiler.
+    /// Validate, emit generated wrapper crate, and write dry-run manifest without compiling.
+    #[arg(long)]
     pub dry_run: bool,
+    /// Emit machine-readable JSON summary on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
-/// Resolved `xll-abi` dependency source for generated wrapper crates.
-#[derive(Debug, Clone)]
-pub enum AbiSource {
-    /// Local filesystem checkout (`--xll-abi-path` or detected workspace root).
-    Path(PathBuf),
-    /// Published `crates.io` version requirement when running a standalone installed CLI.
-    Version(String),
+/// Inspect the same crate once for both the wrapper and the CLI discovery counts.
+pub struct Plan {
+    pub config: XllConfig,
+    pub target_root: PathBuf,
+    pub tool_root: Option<PathBuf>,
+    pub wrapper: Wrapper,
 }
 
-impl AbiSource {
-    /// Convert into the borrowed [`AbiDependency`] used by `xll-codegen`.
-    pub fn as_dep(&self) -> AbiDependency<'_> {
-        match self {
-            Self::Path(path) => AbiDependency::Path(path.as_path()),
-            Self::Version(ver) => AbiDependency::Version(ver.as_str()),
+pub fn plan(config: &Path, abi: Option<&Path>, output: Option<&Path>) -> Result<Plan, CliError> {
+    let path = config.canonicalize().map_err(io_at(config))?;
+    let config = XllConfig::load(&path)?;
+    let target_root = config.resolve_target_path(path.parent().unwrap_or(Path::new(".")));
+    let abi = resolve_xll_abi(abi)?;
+    let dependency = abi.as_deref().map_or(
+        AbiDependency::Version(env!("CARGO_PKG_VERSION")),
+        AbiDependency::Path,
+    );
+    let target_abs = target_root
+        .canonicalize()
+        .unwrap_or_else(|_| target_root.clone());
+    let key = (&target_abs, &config, &dependency);
+    let cached = output.and_then(|dir| Sources::load(dir, &target_abs, &key));
+    let mut sources = Sources::default();
+    let wrapper = match cached {
+        Some(wrapper) => wrapper,
+        None => {
+            let index = CrateIndex::inspect_with_sources(&target_root, |path, text| {
+                if output.is_some() {
+                    sources.observe(path.strip_prefix(&target_root).unwrap_or(path), text);
+                }
+            })?;
+            Wrapper {
+                generated: generate_wrapper_crate_with_abi(
+                    &config,
+                    &index,
+                    &target_abs,
+                    dependency.clone(),
+                )?,
+                functions: index.functions.len(),
+                structs: index.structs.len(),
+            }
         }
+    };
+    if let Some(dir) = output {
+        wrapper.generated.write_to_dir(&dir.join("generated"))?;
+        sources.save(dir, &key, &wrapper);
     }
-
-    fn tool_root(&self) -> Option<PathBuf> {
-        match self {
-            Self::Path(path) => path.parent().and_then(Path::parent).map(Path::to_path_buf),
-            Self::Version(_) => None,
-        }
-    }
+    Ok(Plan {
+        config,
+        target_root,
+        wrapper,
+        tool_root: abi
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(Path::to_owned),
+    })
 }
 
-/// Resolve `xll-abi` from an explicit override, a local workspace checkout, or fall back
-/// to the matching `crates.io` version when invoked from a standalone `cargo install`.
-pub fn resolve_xll_abi(explicit: Option<&Path>) -> Result<AbiSource, CliError> {
-    if let Some(p) = explicit {
-        if p.join("Cargo.toml").is_file() {
-            return Ok(AbiSource::Path(
-                p.canonicalize().unwrap_or_else(|_| p.to_path_buf()),
-            ));
-        }
-        return Err(CliError::XllAbiNotFound);
+fn resolve_xll_abi(explicit: Option<&Path>) -> Result<Option<PathBuf>, CliError> {
+    let local = |path: PathBuf| {
+        path.join("Cargo.toml")
+            .is_file()
+            .then(|| path.canonicalize().unwrap_or(path))
+    };
+    if let Some(path) = explicit {
+        return local(path.to_owned())
+            .map(Some)
+            .ok_or(CliError::XllAbiNotFound);
     }
-
-    let mut candidates = Vec::new();
-    // 1. Compile-time workspace path (works seamlessly for local dev / CI runs).
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("..").join("xll-abi"));
-    // 2. Current working directory workspace layout.
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("crates").join("xll-abi"));
-    }
-    // 3. Relative to current executable.
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            candidates.push(parent.join("..").join("..").join("crates").join("xll-abi"));
-        }
-    }
-
-    for cand in candidates {
-        if cand.join("Cargo.toml").is_file() {
-            return Ok(AbiSource::Path(cand.canonicalize().unwrap_or(cand)));
-        }
-    }
-    Ok(AbiSource::Version(env!("CARGO_PKG_VERSION").to_string()))
+    let sibling = Path::new(env!("CARGO_MANIFEST_DIR")).join("../xll-abi");
+    Ok(local(sibling)
+        .or_else(|| local(PathBuf::from("crates/xll-abi")))
+        .or_else(|| {
+            local(
+                std::env::current_exe()
+                    .ok()?
+                    .parent()?
+                    .join("../../crates/xll-abi"),
+            )
+        }))
 }
 
 /// Execute the full `rust-xll build` pipeline.
 pub fn run_build(opts: &BuildOptions) -> Result<BuildManifest, CliError> {
-    let config_abs = opts
-        .config_path
-        .canonicalize()
-        .map_err(|source| CliError::Io {
-            path: opts.config_path.clone(),
-            source,
-        })?;
-    let config_dir = config_abs.parent().unwrap_or_else(|| Path::new("."));
-    let config = XllConfig::load(&config_abs)?;
-    let abi_source = resolve_xll_abi(opts.xll_abi_path.as_deref())?;
-    let target_root = config.resolve_target_path(config_dir);
-
-    let generated = transpile_from_config_with_abi(&config, config_dir, abi_source.as_dep())?;
-
-    fs::create_dir_all(&opts.output_dir).map_err(|source| CliError::Io {
-        path: opts.output_dir.clone(),
-        source,
-    })?;
-    let generated_dir = opts.output_dir.join("generated");
-    generated.write_to_dir(&generated_dir)?;
+    let output = opts.output.clone().unwrap_or_else(|| {
+        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+        PathBuf::from("outputs").join(stamp)
+    });
+    let plan = plan(&opts.config, opts.xll_abi_path.as_deref(), Some(&output))?;
+    let config = &plan.config;
+    let generated_dir = output.join("generated");
 
     // Snapshot canonical config alongside outputs for reproducibility.
-    let snapshot_yaml = serde_yaml::to_string(&config)?;
-    let snapshot_path = opts.output_dir.join("config.snapshot.yaml");
-    fs::write(&snapshot_path, snapshot_yaml).map_err(|source| CliError::Io {
-        path: snapshot_path,
-        source,
-    })?;
+    let snapshot_yaml = serde_yaml::to_string(config)?;
+    let snapshot_path = output.join("config.snapshot.yaml");
+    fs::write(&snapshot_path, &snapshot_yaml).map_err(io_at(&snapshot_path))?;
 
-    let tool_root = abi_source.tool_root();
+    let binary = if opts.dry_run {
+        None
+    } else {
+        let cargo_target_dir = opts
+            .cargo_target_dir
+            .clone()
+            .unwrap_or_else(|| output.join("cargo-target"));
+        let dll_path = compile_cdylib(config, &generated_dir, &cargo_target_dir)?;
 
-    if opts.dry_run {
-        let manifest = create_manifest(
-            &config,
-            &target_root,
-            tool_root.as_deref(),
-            &generated_dir,
-            &opts.output_dir,
-            None,
-            None,
-            generated.expected_pe_exports,
-            generated.udfs,
-            true,
+        let xll_path = output.join(format!("{}.xll", config.addin.name));
+        fs::copy(dll_path, &xll_path).map_err(io_at(&xll_path))?;
+        let bytes = fs::read(&xll_path).map_err(io_at(&xll_path))?;
+        let report = verify_xll_binary(
+            &xll_path,
+            &bytes,
+            &plan.wrapper.generated.expected_pe_exports,
         )?;
-        write_manifest(&opts.output_dir, &manifest)?;
-        return Ok(manifest);
-    }
-
-    let cargo_target_dir = opts
-        .cargo_target_dir
-        .clone()
-        .unwrap_or_else(|| opts.output_dir.join("cargo-target"));
-    let dll_path = compile_cdylib(&config, &generated_dir, &cargo_target_dir)?;
-
-    let xll_path = opts.output_dir.join(format!("{}.xll", config.addin.name));
-    fs::copy(&dll_path, &xll_path).map_err(|source| CliError::Io {
-        path: xll_path.clone(),
-        source,
-    })?;
-
-    let pe_report = verify_xll_binary(&xll_path, &generated.expected_pe_exports)?;
-
-    let manifest = create_manifest(
-        &config,
-        &target_root,
-        tool_root.as_deref(),
-        &generated_dir,
-        &opts.output_dir,
-        Some(&xll_path),
-        Some(pe_report),
-        generated.expected_pe_exports,
-        generated.udfs,
-        false,
-    )?;
-    write_manifest(&opts.output_dir, &manifest)?;
+        Some((xll_path, bytes, report))
+    };
+    let manifest = create_manifest(plan, &output, &snapshot_yaml, binary)?;
+    let path = output.join("manifest.json");
+    fs::write(&path, serde_json::to_string_pretty(&manifest)?).map_err(io_at(&path))?;
     Ok(manifest)
 }
 
@@ -174,24 +166,10 @@ fn compile_cdylib(
     cargo_target_dir: &Path,
 ) -> Result<PathBuf, CliError> {
     let mut cmd = Command::new("cargo");
-    let mut display_parts = vec!["cargo".to_string()];
-
     match config.build.backend {
-        BuildBackend::CargoXwin => {
-            cmd.arg("xwin")
-                .arg("build")
-                .arg("--xwin-arch")
-                .arg("x86_64");
-            display_parts.push("xwin".to_string());
-            display_parts.push("build".to_string());
-            display_parts.push("--xwin-arch".to_string());
-            display_parts.push("x86_64".to_string());
-        }
-        BuildBackend::Cargo => {
-            cmd.arg("build");
-            display_parts.push("build".to_string());
-        }
-    }
+        BuildBackend::CargoXwin => cmd.args(["xwin", "build", "--xwin-arch", "x86_64"]),
+        BuildBackend::Cargo => cmd.arg("build"),
+    };
 
     cmd.arg("--manifest-path")
         .arg(generated_dir.join("Cargo.toml"))
@@ -200,13 +178,9 @@ fn compile_cdylib(
         .arg("--target-dir")
         .arg(cargo_target_dir);
 
-    display_parts.push("--target".to_string());
-    display_parts.push(config.build.target_triple.clone());
-
     let profile_dir = match config.build.profile {
         BuildProfile::Release => {
             cmd.arg("--release");
-            display_parts.push("--release".to_string());
             "release"
         }
         BuildProfile::Dev => "debug",
@@ -223,15 +197,11 @@ fn compile_cdylib(
         cmd.env("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS", flags);
     }
 
-    let output = cmd.output().map_err(|source| CliError::Io {
-        path: PathBuf::from("cargo"),
-        source,
-    })?;
-
+    let output = cmd.output().map_err(io_at("cargo"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         return Err(CliError::BuildCommandFailed {
-            command: display_parts.join(" "),
+            command: format!("{cmd:?}"),
             code: output.status.code(),
             stderr,
         });
@@ -245,10 +215,4 @@ fn compile_cdylib(
         return Err(CliError::MissingDllArtifact(dll_path));
     }
     Ok(dll_path)
-}
-
-fn write_manifest(output_dir: &Path, manifest: &BuildManifest) -> Result<(), CliError> {
-    let path = output_dir.join("manifest.json");
-    let json = serde_json::to_string_pretty(manifest)?;
-    fs::write(&path, json).map_err(|source| CliError::Io { path, source })
 }

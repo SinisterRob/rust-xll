@@ -1,20 +1,19 @@
 //! Standalone `rust-xll` CLI for transpiling, cross-compiling, and verifying 64-bit Excel XLL add-ins.
 
 mod builder;
+mod cache;
 mod error;
 mod manifest;
 mod pe_verify;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use chrono::Local;
 use clap::{Parser, Subcommand};
-use xll_codegen::{CrateIndex, XllConfig, transpile_from_config_with_abi};
 
-use crate::builder::{BuildOptions, resolve_xll_abi, run_build};
-use crate::error::CliError;
+use crate::builder::{BuildOptions, plan, run_build};
+use crate::error::{CliError, io_at};
 use crate::manifest::BuildManifest;
 use crate::pe_verify::verify_xll_binary;
 
@@ -29,26 +28,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Transpile a Rust crate from `xll.yaml`, cross-compile to 64-bit Windows `.xll`, and verify PE exports.
-    Build {
-        /// Path to `xll.yaml` configuration file.
-        #[arg(short, long)]
-        config: PathBuf,
-        /// Output directory (defaults to `./outputs/YYYYMMDD_HHMMSS/`).
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Optional override path to the `xll-abi` runtime crate.
-        #[arg(long)]
-        xll_abi_path: Option<PathBuf>,
-        /// Optional shared Cargo target directory to reuse build artifacts across runs.
-        #[arg(long)]
-        cargo_target_dir: Option<PathBuf>,
-        /// Validate, emit generated wrapper crate, and write dry-run manifest without compiling.
-        #[arg(long)]
-        dry_run: bool,
-        /// Emit machine-readable JSON summary on stdout.
-        #[arg(long)]
-        json: bool,
-    },
+    Build(BuildOptions),
     /// Inspect a target crate and show all transpiled Excel UDFs without building.
     Inspect {
         /// Path to `xll.yaml` configuration file.
@@ -105,23 +85,9 @@ fn main() -> ExitCode {
 
 fn dispatch(cli: Cli) -> Result<(), CliError> {
     match cli.command {
-        Commands::Build {
-            config,
-            output,
-            xll_abi_path,
-            cargo_target_dir,
-            dry_run,
-            json,
-        } => {
-            let output_dir = output.unwrap_or_else(default_output_dir);
-            let manifest = run_build(&BuildOptions {
-                config_path: config,
-                output_dir,
-                xll_abi_path,
-                cargo_target_dir,
-                dry_run,
-            })?;
-            if json {
+        Commands::Build(options) => {
+            let manifest = run_build(&options)?;
+            if options.json {
                 println!("{}", serde_json::to_string_pretty(&manifest)?);
             } else {
                 print_build_summary(&manifest);
@@ -133,23 +99,15 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             xll_abi_path,
             json,
         } => {
-            let cfg_abs = config.canonicalize().map_err(|source| CliError::Io {
-                path: config.clone(),
-                source,
-            })?;
-            let cfg_dir = cfg_abs.parent().unwrap_or_else(|| Path::new("."));
-            let cfg = XllConfig::load(&cfg_abs)?;
-            let abi = resolve_xll_abi(xll_abi_path.as_deref())?;
-            let generated = transpile_from_config_with_abi(&cfg, cfg_dir, abi.as_dep())?;
-            let target_root = cfg.resolve_target_path(cfg_dir);
-            let index = CrateIndex::inspect_crate(&target_root)?;
-
+            let plan = plan(&config, xll_abi_path.as_deref(), None)?;
+            let cfg = plan.config;
+            let generated = plan.wrapper.generated;
             if json {
                 let payload = serde_json::json!({
                     "addin": cfg.addin.name,
                     "target_crate": cfg.target.crate_name,
-                    "discovered_pub_functions": index.functions.len(),
-                    "discovered_pub_structs": index.structs.len(),
+                    "discovered_pub_functions": plan.wrapper.functions,
+                    "discovered_pub_structs": plan.wrapper.structs,
                     "expected_pe_exports": generated.expected_pe_exports,
                     "udfs": generated.udfs,
                 });
@@ -160,8 +118,8 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
                     cfg.addin.name,
                     cfg.addin.display_name,
                     cfg.target.crate_name,
-                    index.functions.len(),
-                    index.structs.len()
+                    plan.wrapper.functions,
+                    plan.wrapper.structs
                 );
                 println!("Exported UDFs ({}):", generated.udfs.len());
                 for udf in &generated.udfs {
@@ -183,14 +141,12 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             json,
         } => {
             if let Some(m_path) = manifest {
-                let raw = fs::read_to_string(&m_path).map_err(|source| CliError::Io {
-                    path: m_path,
-                    source,
-                })?;
+                let raw = fs::read_to_string(&m_path).map_err(io_at(&m_path))?;
                 let parsed: BuildManifest = serde_json::from_str(&raw)?;
                 expect.extend(parsed.expected_pe_exports);
             }
-            let report = verify_xll_binary(&xll_path, &expect)?;
+            let bytes = fs::read(&xll_path).map_err(io_at(&xll_path))?;
+            let report = verify_xll_binary(&xll_path, &bytes, &expect)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -214,50 +170,36 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             crate_name,
             target_path,
         } => {
+            // JSON string literals are valid double-quoted YAML, including Windows paths.
+            let display_name = serde_json::to_string(&format!("{package} XLL"))?;
+            let package = serde_json::to_string(&package)?;
+            let crate_name = serde_json::to_string(&crate_name)?;
+            let target_path = serde_json::to_string(&target_path)?;
             let content = format!(
                 r#"# Generated by `rust-xll init`.
 addin:
-  name: "{crate_name}"
-  display_name: "{package} XLL"
-  category: "{package}"
-  function_prefix: ""
-  handle_prefix: "xll"
-  thread_safe: true
-  error_mode: "excel_error"
-  default_vector_orientation: "column"
-  default_blank_policy: "nan"
+  name: {crate_name}
+  display_name: {display_name}
+  category: {package}
 
 target:
-  package: "{package}"
-  crate_name: "{crate_name}"
-  path: "{target_path}"
-  features: []
+  package: {package}
+  crate_name: {crate_name}
+  path: {target_path}
 
+# Use "cargo" on Windows with MSVC.
 build:
-  target_triple: "x86_64-pc-windows-msvc"
-  profile: "release"
   backend: "cargo-xwin"
-  seed: 42069
-
-grid_adapters: {{}}
 
 exports:
   - rust_path: "replace_with_pub_fn"
 "#
             );
-            fs::write(&output, content).map_err(|source| CliError::Io {
-                path: output.clone(),
-                source,
-            })?;
+            fs::write(&output, content).map_err(io_at(&output))?;
             println!("Wrote starter configuration to {}", output.display());
             Ok(())
         }
     }
-}
-
-fn default_output_dir() -> PathBuf {
-    let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
-    PathBuf::from("outputs").join(stamp)
 }
 
 fn print_build_summary(m: &BuildManifest) {
@@ -277,8 +219,9 @@ fn print_build_summary(m: &BuildManifest) {
             m.xll_sha256.as_deref().unwrap_or("n/a")
         );
     }
+    let status = if m.dry_run { "expected" } else { "verified" };
     println!(
-        "  UDFs:       {} exported ({} PE symbols verified)",
+        "  UDFs:       {} exported ({} PE symbols {status})",
         m.udfs.len(),
         m.expected_pe_exports.len()
     );

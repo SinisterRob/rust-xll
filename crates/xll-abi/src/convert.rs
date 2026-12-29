@@ -63,10 +63,22 @@ pub fn deref_arg<'a>(ptr: *const Xloper12, arg: &'static str) -> Result<&'a Xlop
     Ok(unsafe { &*ptr })
 }
 
+// A single cell can arrive directly or wrapped in a one-cell range.
+fn scalar(mut op: &Xloper12) -> &Xloper12 {
+    while let Some((1, 1, cells)) = op.as_multi() {
+        op = &cells[0];
+    }
+    op
+}
+
 /// Extract a finite `f64` scalar from an `XLOPER12`.
 pub fn from_xloper_f64(ptr: *const Xloper12, arg: &'static str) -> Result<f64, AbiError> {
-    let op = deref_arg(ptr, arg)?;
-    extract_f64_cell(op, arg, BlankPolicy::Error, 0, 0, true)
+    let value = from_xloper_f64_with_policy(ptr, arg, BlankPolicy::Error)?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(AbiError::NotFinite { arg })
+    }
 }
 
 /// Extract an `f64` scalar allowing `NaN` when the cell is blank under `policy`.
@@ -76,7 +88,7 @@ pub fn from_xloper_f64_with_policy(
     policy: BlankPolicy,
 ) -> Result<f64, AbiError> {
     let op = deref_arg(ptr, arg)?;
-    extract_f64_cell(op, arg, policy, 0, 0, false)
+    extract_f64_cell(op, arg, policy, 0, 0)
 }
 
 fn extract_f64_cell(
@@ -85,22 +97,12 @@ fn extract_f64_cell(
     blank_policy: BlankPolicy,
     row: usize,
     col: usize,
-    require_finite: bool,
 ) -> Result<f64, AbiError> {
+    let op = scalar(op);
     match op.base_type() {
-        XLTYPE_NUM => {
-            let v = unsafe { op.val.num };
-            if require_finite && !v.is_finite() {
-                return Err(AbiError::NotFinite { arg });
-            }
-            Ok(v)
-        }
+        XLTYPE_NUM => Ok(unsafe { op.val.num }),
         XLTYPE_INT => Ok(f64::from(unsafe { op.val.w })),
-        XLTYPE_BOOL => Ok(if unsafe { op.val.xbool } != 0 {
-            1.0
-        } else {
-            0.0
-        }),
+        XLTYPE_BOOL => Ok(f64::from(unsafe { op.val.xbool } != 0)),
         XLTYPE_NIL | XLTYPE_MISSING => match blank_policy {
             BlankPolicy::Nan => Ok(f64::NAN),
             BlankPolicy::Zero => Ok(0.0),
@@ -110,17 +112,6 @@ fn extract_f64_cell(
             arg,
             code: unsafe { op.val.err },
         }),
-        XLTYPE_MULTI => {
-            if let Some((1, 1, slice)) = op.as_multi() {
-                extract_f64_cell(&slice[0], arg, blank_policy, row, col, require_finite)
-            } else {
-                Err(AbiError::TypeMismatch {
-                    arg,
-                    expected: "numeric scalar",
-                    actual_xltype: op.base_type(),
-                })
-            }
-        }
         other => Err(AbiError::TypeMismatch {
             arg,
             expected: "numeric scalar",
@@ -131,12 +122,10 @@ fn extract_f64_cell(
 
 /// Extract an exact integer (`i64`) from an `XLOPER12`.
 pub fn from_xloper_i64(ptr: *const Xloper12, arg: &'static str) -> Result<i64, AbiError> {
-    let op = deref_arg(ptr, arg)?;
-    if op.base_type() == XLTYPE_INT {
-        return Ok(i64::from(unsafe { op.val.w }));
-    }
     let v = from_xloper_f64(ptr, arg)?;
-    if v.fract() != 0.0 || v < (i64::MIN as f64) || v > (i64::MAX as f64) {
+    // i64::MAX rounds up to 2^63 as f64. The upper endpoint is exclusive.
+    let min = i64::MIN as f64;
+    if v.fract() != 0.0 || !(min..-min).contains(&v) {
         return Err(AbiError::IntegerOutOfRange { arg, value: v });
     }
     Ok(v as i64)
@@ -163,7 +152,11 @@ pub fn from_xloper_u32(ptr: *const Xloper12, arg: &'static str) -> Result<u32, A
 /// Extract an exact `u64` from an `XLOPER12`.
 pub fn from_xloper_u64(ptr: *const Xloper12, arg: &'static str) -> Result<u64, AbiError> {
     let v = from_xloper_f64(ptr, arg)?;
-    if v.fract() != 0.0 || v < 0.0 || v > 9_007_199_254_740_992.0 {
+    exact_unsigned(v, arg)
+}
+
+fn exact_unsigned(v: f64, arg: &'static str) -> Result<u64, AbiError> {
+    if !(0.0..=9_007_199_254_740_992.0).contains(&v) || v.fract() != 0.0 {
         return Err(AbiError::IntegerOutOfRange { arg, value: v });
     }
     Ok(v as u64)
@@ -180,7 +173,7 @@ pub fn from_xloper_usize(ptr: *const Xloper12, arg: &'static str) -> Result<usiz
 
 /// Extract a boolean from an `XLOPER12`.
 pub fn from_xloper_bool(ptr: *const Xloper12, arg: &'static str) -> Result<bool, AbiError> {
-    let op = deref_arg(ptr, arg)?;
+    let op = scalar(deref_arg(ptr, arg)?);
     match op.base_type() {
         XLTYPE_BOOL => Ok(unsafe { op.val.xbool } != 0),
         XLTYPE_NUM => Ok(unsafe { op.val.num } != 0.0),
@@ -189,17 +182,6 @@ pub fn from_xloper_bool(ptr: *const Xloper12, arg: &'static str) -> Result<bool,
             arg,
             code: unsafe { op.val.err },
         }),
-        XLTYPE_MULTI => {
-            if let Some((1, 1, slice)) = op.as_multi() {
-                from_xloper_bool(&slice[0], arg)
-            } else {
-                Err(AbiError::TypeMismatch {
-                    arg,
-                    expected: "boolean",
-                    actual_xltype: op.base_type(),
-                })
-            }
-        }
         other => Err(AbiError::TypeMismatch {
             arg,
             expected: "boolean",
@@ -210,24 +192,13 @@ pub fn from_xloper_bool(ptr: *const Xloper12, arg: &'static str) -> Result<bool,
 
 /// Extract a UTF-8 `String` from an `XLOPER12`.
 pub fn from_xloper_string(ptr: *const Xloper12, arg: &'static str) -> Result<String, AbiError> {
-    let op = deref_arg(ptr, arg)?;
+    let op = scalar(deref_arg(ptr, arg)?);
     match op.base_type() {
         XLTYPE_STR => Ok(op.as_string().unwrap_or_default()),
         XLTYPE_ERR => Err(AbiError::ExcelErrorCell {
             arg,
             code: unsafe { op.val.err },
         }),
-        XLTYPE_MULTI => {
-            if let Some((1, 1, slice)) = op.as_multi() {
-                from_xloper_string(&slice[0], arg)
-            } else {
-                Err(AbiError::TypeMismatch {
-                    arg,
-                    expected: "string",
-                    actual_xltype: op.base_type(),
-                })
-            }
-        }
         other => Err(AbiError::TypeMismatch {
             arg,
             expected: "string",
@@ -262,30 +233,7 @@ pub fn from_xloper_vec_f64(
     arg: &'static str,
     blank_policy: BlankPolicy,
 ) -> Result<Vec<f64>, AbiError> {
-    let op = deref_arg(ptr, arg)?;
-    match op.base_type() {
-        XLTYPE_MULTI => {
-            let Some((rows, cols, slice)) = op.as_multi() else {
-                return Err(AbiError::EmptyRange { arg });
-            };
-            if rows > 1 && cols > 1 {
-                return Err(AbiError::Expected1DRange { arg, rows, cols });
-            }
-            let mut out = Vec::with_capacity(slice.len());
-            for (idx, cell) in slice.iter().enumerate() {
-                let r = idx / cols;
-                let c = idx % cols;
-                out.push(extract_f64_cell(cell, arg, blank_policy, r, c, false)?);
-            }
-            Ok(out)
-        }
-        XLTYPE_ERR => Err(AbiError::ExcelErrorCell {
-            arg,
-            code: unsafe { op.val.err },
-        }),
-        XLTYPE_MISSING | XLTYPE_NIL => Err(AbiError::EmptyRange { arg }),
-        _ => Ok(vec![extract_f64_cell(op, arg, blank_policy, 0, 0, false)?]),
-    }
+    Ok(numeric_range(deref_arg(ptr, arg)?, arg, blank_policy, true)?.data)
 }
 
 /// Extract a 1D `Vec<usize>` from a row range, column range, or scalar.
@@ -294,14 +242,10 @@ pub fn from_xloper_vec_usize(
     arg: &'static str,
 ) -> Result<Vec<usize>, AbiError> {
     let floats = from_xloper_vec_f64(ptr, arg, BlankPolicy::Error)?;
-    let mut out = Vec::with_capacity(floats.len());
-    for v in floats {
-        if !v.is_finite() || v.fract() != 0.0 || v < 0.0 || v > 9_007_199_254_740_992.0 {
-            return Err(AbiError::IntegerOutOfRange { arg, value: v });
-        }
-        out.push(v as usize);
-    }
-    Ok(out)
+    floats
+        .into_iter()
+        .map(|v| exact_unsigned(v, arg).map(|n| n as usize))
+        .collect()
 }
 
 /// Extract a row-major 2D `f64` matrix (`Grid2D`) from an Excel range.
@@ -313,39 +257,34 @@ pub fn from_xloper_grid2d(
     arg: &'static str,
     blank_policy: BlankPolicy,
 ) -> Result<Grid2D, AbiError> {
-    let op = deref_arg(ptr, arg)?;
-    match op.base_type() {
-        XLTYPE_MULTI => {
-            let Some((rows, cols, slice)) = op.as_multi() else {
-                return Err(AbiError::EmptyRange { arg });
-            };
-            let mut data = Vec::with_capacity(slice.len());
-            for (idx, cell) in slice.iter().enumerate() {
-                let r = idx / cols;
-                let c = idx % cols;
-                data.push(extract_f64_cell(cell, arg, blank_policy, r, c, false)?);
-            }
-            Ok(Grid2D { rows, cols, data })
-        }
-        XLTYPE_ERR => Err(AbiError::ExcelErrorCell {
-            arg,
-            code: unsafe { op.val.err },
-        }),
-        XLTYPE_MISSING | XLTYPE_NIL => Err(AbiError::EmptyRange { arg }),
-        _ => {
-            let v = extract_f64_cell(op, arg, blank_policy, 0, 0, false)?;
-            Ok(Grid2D {
-                rows: 1,
-                cols: 1,
-                data: vec![v],
-            })
-        }
-    }
+    numeric_range(deref_arg(ptr, arg)?, arg, blank_policy, false)
 }
 
-// ===========================================================================
-// Outbound conversions: Rust -> OwnedXloper12
-// ===========================================================================
+fn numeric_range(
+    op: &Xloper12,
+    arg: &'static str,
+    policy: BlankPolicy,
+    vector: bool,
+) -> Result<Grid2D, AbiError> {
+    let (rows, cols, cells) = match op.base_type() {
+        XLTYPE_MULTI => op.as_multi().ok_or(AbiError::EmptyRange { arg })?,
+        XLTYPE_MISSING | XLTYPE_NIL => return Err(AbiError::EmptyRange { arg }),
+        _ => (1, 1, std::slice::from_ref(op)),
+    };
+    if vector && rows > 1 && cols > 1 {
+        return Err(AbiError::Expected1DRange { arg, rows, cols });
+    }
+    let mut data = Vec::with_capacity(cells.len());
+    for (i, cell) in cells.iter().enumerate() {
+        // Only the blank-cell diagnostic needs coordinates.
+        data.push(if cell.base_type() == XLTYPE_NUM {
+            unsafe { cell.val.num }
+        } else {
+            extract_f64_cell(cell, arg, policy, i / cols, i % cols)?
+        });
+    }
+    Ok(Grid2D { rows, cols, data })
+}
 
 /// Convert an `f64` to an Excel cell (`#NUM!` if non-finite).
 #[must_use]
@@ -471,19 +410,24 @@ pub fn to_xloper_key_value_table(
 /// vectors (such as `n - 1` LDFs next to `n` reserves) form a valid Excel grid.
 pub fn to_xloper_column_table(
     headers: Option<&[&str]>,
-    mut columns: Vec<Vec<OwnedXloper12>>,
+    columns: Vec<Vec<OwnedXloper12>>,
 ) -> Result<OwnedXloper12, AbiError> {
     let n_cols = columns.len();
-    if n_cols == 0 {
-        return Ok(OwnedXloper12::err(XlErr::Na));
-    }
+
     let data_rows = columns.iter().map(Vec::len).max().unwrap_or(0);
     let header_rows = usize::from(headers.is_some());
     let total_rows = data_rows + header_rows;
-    if total_rows == 0 {
+    if n_cols == 0 || total_rows == 0 {
         return Ok(OwnedXloper12::err(XlErr::Na));
     }
 
+    if headers.is_none() && n_cols == 1 {
+        return OwnedXloper12::multi(
+            total_rows,
+            1,
+            columns.into_iter().next().unwrap_or_default(),
+        );
+    }
     let mut cells = Vec::with_capacity(total_rows * n_cols);
     if let Some(hdrs) = headers {
         for col_idx in 0..n_cols {
@@ -492,14 +436,13 @@ pub fn to_xloper_column_table(
         }
     }
 
-    // Reverse each column so `pop()` yields elements in O(1) without moving out of indices.
-    for col in &mut columns {
-        col.reverse();
-    }
+    let mut columns: Vec<_> = columns.into_iter().map(Vec::into_iter).collect();
     for _ in 0..data_rows {
-        for col in &mut columns {
-            cells.push(col.pop().unwrap_or_else(OwnedXloper12::nil));
-        }
+        cells.extend(
+            columns
+                .iter_mut()
+                .map(|col| col.next().unwrap_or_else(OwnedXloper12::nil)),
+        );
     }
 
     OwnedXloper12::multi(total_rows, n_cols, cells)
@@ -520,7 +463,7 @@ pub fn error_to_xloper(err: &AbiError, mode: ErrorMode) -> OwnedXloper12 {
 /// Panic-safe UDF execution wrapper.
 ///
 /// Catches any Rust unwind at the FFI boundary and converts both [`AbiError`]
-/// and caught panics into DLL-owned `XLOPER12` error values so Excel never crashes.
+/// and caught panics into DLL-owned `XLOPER12` error values when built with unwind support.
 pub fn catch_udf<F>(error_mode: ErrorMode, f: F) -> *mut Xloper12
 where
     F: FnOnce() -> Result<OwnedXloper12, AbiError>,

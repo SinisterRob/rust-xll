@@ -100,6 +100,85 @@ mod tests {
     }
 
     #[test]
+    fn writing_an_unchanged_wrapper_preserves_cargo_inputs() {
+        let root = workspace_root();
+        let dir = root.join("examples/sample-math");
+        let cfg = XllConfig::load(&dir.join("xll.yaml")).unwrap();
+        let generated = transpile_from_config(&cfg, &dir, &root.join("crates/xll-abi")).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        generated.write_to_dir(out.path()).unwrap();
+        let path = out.path().join("src/lib.rs");
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        file.set_modified(stamp).unwrap();
+        drop(file);
+        generated.write_to_dir(out.path()).unwrap();
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), stamp);
+        std::fs::write(&path, "stale").unwrap();
+        generated.write_to_dir(out.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), generated.lib_rs);
+    }
+
+    #[test]
+    fn rejects_collisions_with_implicit_exports() {
+        let root = workspace_root();
+        let dir = root.join("examples/sample-math");
+        let mut cfg = XllConfig::load(&dir.join("xll.yaml")).unwrap();
+        for (c, excel) in [
+            ("xlAutoOpen", "ADD"),
+            ("xll_summarize_mean", "ADD"),
+            ("xll_add", "summarize.mean"),
+        ] {
+            cfg.exports[0].c_name = Some(c.into());
+            cfg.exports[0].excel_name = Some(excel.into());
+            let err = transpile_from_config(&cfg, &dir, &root.join("crates/xll-abi")).unwrap_err();
+            assert!(err.to_string().contains("duplicate"));
+        }
+    }
+
+    #[test]
+    fn optional_adapters_are_never_silently_replaced_with_none() {
+        let dir = workspace_root().join("examples/sample-math");
+        let cfg = XllConfig::load(&dir.join("xll.yaml")).unwrap();
+        let ty = syn::parse_str("Option<MatrixView>").unwrap();
+        let err = types::classify_param(&ty, &cfg, &CrateIndex::default(), "", "sum", "grid")
+            .unwrap_err();
+        assert!(matches!(err, CodegenError::UnsupportedType { .. }));
+    }
+
+    #[test]
+    fn nested_modules_and_associated_functions_keep_their_own_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        std::fs::create_dir_all(src.join("outer/inner")).unwrap();
+        std::fs::write(src.join("lib.rs"), "pub mod outer;").unwrap();
+        std::fs::write(src.join("outer.rs"), "pub mod inner { pub mod child; }").unwrap();
+        std::fs::write(
+            src.join("outer/inner/child.rs"),
+            r#"
+            pub struct Data { pub n: usize }
+            impl Data {
+                /// Count values.
+                pub fn count(n: usize) -> usize { n }
+                pub fn skip(&self) {}
+            }
+            pub fn identity(x: f64) -> f64 { x }
+        "#,
+        )
+        .unwrap();
+        let index = CrateIndex::inspect_crate(root.path()).unwrap();
+        assert_eq!(index.functions.len(), 2);
+        let count = &index.functions["outer::inner::child::Data::count"];
+        assert_eq!(count.doc_summary, "Count values.");
+        assert_eq!(count.params[0].name, "n");
+        assert!(
+            index
+                .functions
+                .contains_key("outer::inner::child::identity")
+        );
+    }
+
+    #[test]
     fn golden_exports_def_format_is_stable() {
         let root = workspace_root();
         let sample_dir = root.join("examples").join("sample-math");
