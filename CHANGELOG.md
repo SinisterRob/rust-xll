@@ -4,7 +4,11 @@ All notable changes to `rust-xll` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-29
+
+### Added
+- `CrateIndex::inspect_with_sources` reports the source files read during inspection and missing module paths that could change resolution.
+- The README walks through building an add-in, loading it in Excel, and checking worksheet formulas against their expected results.
 
 ### Changed
 - `inspect` reads the target crate once. Repeated builds preserve unchanged wrapper files so Cargo can reuse prior work.
