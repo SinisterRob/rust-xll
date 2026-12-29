@@ -7,6 +7,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/xll-codegen"
+readme = "../../README.md"
+keywords = ["excel", "xll", "codegen", "syn", "ffi"]
+categories = ["development-tools::ffi", "parsing"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

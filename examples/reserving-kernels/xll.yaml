@@ -1,5 +1,10 @@
-# Real-world rust-xll configuration targeting `reserving-kernels` with zero modifications
-# to the upstream crate. Compiles directly to a standalone 64-bit `reserving_kernels.xll`.
+# Real-world rust-xll reference configuration targeting `reserving-kernels` v0.7.x
+# with zero modifications to the upstream crate.
+#
+# Note: `reserving-kernels` itself also ships a hand-written standalone add-in
+# under `bindings/xll/` exposing 51 `RK.*` formulas (including ODP/CDR bootstraps
+# and excess layer models). This example demonstrates how `rust-xll` maps an
+# unmodified pure-Rust library's free functions and structs declaratively.
 
 addin:
   name: "reserving_kernels"
@@ -15,8 +20,8 @@ addin:
 target:
   package: "reserving-kernels"
   crate_name: "reserving_kernels"
-  # Relative path to sibling `reserving-kernels` checkout (adjust for your workspace layout).
-  path: "../../../../finance/reserving-kernels"
+  # Relative path to the `reserving-kernels` checkout (adjust for your workspace layout).
+  path: "../../../../actuarial/lossflow/reserving-kernels"
   features: []
 
 build:
@@ -43,17 +48,8 @@ enum_adapters:
       allow_negative: "AllowNegativeIncrements"
 
 struct_adapters:
-  BootstrapConfig:
-    rust_path: "reserving_kernels::bootstrap_odp::BootstrapConfig"
-    fields:
-      - name: "iterations"
-        ty: "usize"
-        default: "1000"
-      - name: "seed"
-        ty: "u64"
-        default: "42069"
   MackTailSpec:
-    rust_path: "reserving_kernels::mack::MackTailSpec"
+    rust_path: "reserving_kernels::stochastic::mack::MackTailSpec"
     fields:
       - name: "tail_factor"
         ty: "f64"
@@ -66,33 +62,33 @@ struct_adapters:
 
 exports:
   # ---- Age-to-age LDF & CDF selectors --------------------------------------
-  - rust_path: "ldf::volume_weighted"
+  - rust_path: "deterministic::ldf::volume_weighted"
     excel_name: "LDF_VW"
     vector_orientation: "row"
-  - rust_path: "ldf::simple_average"
+  - rust_path: "deterministic::ldf::simple_average"
     excel_name: "LDF_AVG"
     vector_orientation: "row"
-  - rust_path: "ldf::median"
+  - rust_path: "deterministic::ldf::median"
     excel_name: "LDF_MEDIAN"
     vector_orientation: "row"
-  - rust_path: "ldf::ex_hi_lo"
+  - rust_path: "deterministic::ldf::ex_hi_lo"
     excel_name: "LDF_EXHILO"
     vector_orientation: "row"
-  - rust_path: "ldf::volume_weighted_last_n"
+  - rust_path: "deterministic::ldf::volume_weighted_last_n"
     excel_name: "LDF_VW_LAST_N"
     vector_orientation: "row"
-  - rust_path: "ldf::simple_average_last_n"
+  - rust_path: "deterministic::ldf::simple_average_last_n"
     excel_name: "LDF_AVG_LAST_N"
     vector_orientation: "row"
-  - rust_path: "ldf::cdf_from_ldf"
+  - rust_path: "deterministic::ldf::cdf_from_ldf"
     excel_name: "CDF"
     vector_orientation: "row"
-  - rust_path: "ldf::pct_reported"
+  - rust_path: "deterministic::ldf::pct_reported"
     excel_name: "PCT_REPORTED"
     vector_orientation: "row"
 
   # ---- Parametric tail factor fitting --------------------------------------
-  - rust_path: "tail::bondy"
+  - rust_path: "deterministic::tail::bondy"
     excel_name: "TAIL_BONDY"
     return_mode: "key_value"
     fields:
@@ -101,7 +97,7 @@ exports:
       - "slope"
       - "r_squared"
       - "n_points_used"
-  - rust_path: "tail::generalized_bondy"
+  - rust_path: "deterministic::tail::generalized_bondy"
     excel_name: "TAIL_GEN_BONDY"
     return_mode: "key_value"
     fields:
@@ -112,7 +108,7 @@ exports:
       - "n_points_used"
 
   # ---- Deterministic point reserving methods -------------------------------
-  - rust_path: "chain_ladder::project_unchecked"
+  - rust_path: "deterministic::chain_ladder::project_unchecked"
     excel_name: "CHAIN_LADDER"
     return_mode: "table"
     headers: true
@@ -120,11 +116,11 @@ exports:
       - "latest"
       - "ultimates"
       - "reserves"
-  - rust_path: "chain_ladder::project_unchecked"
+  - rust_path: "deterministic::chain_ladder::project_unchecked"
     excel_name: "CHAIN_LADDER_RESERVE"
     return_mode: "field"
     field: "total_reserve"
-  - rust_path: "bf::project_unchecked"
+  - rust_path: "deterministic::bf::project_unchecked"
     excel_name: "BF"
     return_mode: "table"
     headers: true
@@ -134,12 +130,12 @@ exports:
       - "expected_ultimate"
       - "reserves"
       - "ultimates"
-  - rust_path: "bf::expected_from_premium"
+  - rust_path: "deterministic::bf::expected_from_premium"
     excel_name: "BF_EXPECTED"
     vector_orientation: "column"
-  - rust_path: "cape_cod::elr"
+  - rust_path: "deterministic::cape_cod::elr"
     excel_name: "CAPE_COD_ELR"
-  - rust_path: "brosius::project"
+  - rust_path: "deterministic::brosius::project"
     excel_name: "BROSIUS"
     return_mode: "table"
     headers: true
@@ -147,11 +143,11 @@ exports:
       - "latest"
       - "ultimate"
       - "reserve"
-  - rust_path: "benktander::mack_optimal_credibility"
+  - rust_path: "deterministic::benktander::mack_optimal_credibility"
     excel_name: "MACK_CREDIBILITY"
 
   # ---- Mack (1993) stochastic chain-ladder standard errors -----------------
-  - rust_path: "mack::analyze"
+  - rust_path: "stochastic::mack::analyze"
     excel_name: "MACK"
     return_mode: "handle"
     fields:
@@ -164,7 +160,7 @@ exports:
       - "cv"
       - "ldf"
       - "sigma_sq"
-  - rust_path: "mack::analyze"
+  - rust_path: "stochastic::mack::analyze"
     excel_name: "MACK_TABLE"
     return_mode: "table"
     headers: true
@@ -173,7 +169,7 @@ exports:
       - "reserve"
       - "standard_error"
       - "cv"
-  - rust_path: "mack::analyze"
+  - rust_path: "stochastic::mack::analyze"
     excel_name: "MACK_SUMMARY"
     return_mode: "key_value"
     fields:
@@ -181,7 +177,7 @@ exports:
       - "total_mse"
       - "total_standard_error"
       - "total_cv"
-  - rust_path: "mack::analyze_with_tail_uncertainty"
+  - rust_path: "stochastic::mack::analyze_with_tail_uncertainty"
     excel_name: "MACK_TAIL_SUMMARY"
     return_mode: "key_value"
     fields:
@@ -190,8 +186,8 @@ exports:
       - "total_standard_error"
       - "total_cv"
 
-  # ---- ODP GLM & deterministic ODP bootstrap -------------------------------
-  - rust_path: "bootstrap_odp::fit_odp"
+  # ---- ODP GLM -------------------------------------------------------------
+  - rust_path: "stochastic::bootstrap_odp::fit_odp"
     excel_name: "ODP_FIT"
     return_mode: "key_value"
     fields:
@@ -203,30 +199,11 @@ exports:
       - "analytic_total_process_se"
       - "analytic_total_param_se"
       - "analytic_total_prediction_error"
-  - rust_path: "bootstrap_odp::bootstrap_summary"
-    excel_name: "BOOTSTRAP_ODP"
-    return_mode: "key_value"
-    fields:
-      - "mean"
-      - "std_dev"
-      - "p50"
-      - "p75"
-      - "p90"
-      - "p95"
-      - "p99"
 
-  # ---- Severity & excess layer pricing -------------------------------------
-  - rust_path: "severity::paid_severity"
+  # ---- Severity & frequency-severity ---------------------------------------
+  - rust_path: "excess::severity::paid_severity"
     excel_name: "PAID_SEVERITY"
-  - rust_path: "severity::incurred_severity"
+  - rust_path: "excess::severity::incurred_severity"
     excel_name: "INCURRED_SEVERITY"
-  - rust_path: "severity::frequency_severity_ultimate"
+  - rust_path: "excess::severity::frequency_severity_ultimate"
     excel_name: "FREQ_SEV_ULT"
-  - rust_path: "excess_layers::expected_layer"
-    excel_name: "EXPECTED_LAYER"
-  - rust_path: "excess_layers::simulated_layer"
-    excel_name: "SIMULATED_LAYER"
-  - rust_path: "excess_layers::exceedance_prob"
-    excel_name: "EXCEEDANCE_PROB"
-  - rust_path: "excess_layers::limited_mean"
-    excel_name: "LIMITED_MEAN"

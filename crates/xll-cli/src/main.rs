@@ -11,9 +11,9 @@ use std::process::ExitCode;
 
 use chrono::Local;
 use clap::{Parser, Subcommand};
-use xll_codegen::{CrateIndex, XllConfig, transpile_from_config};
+use xll_codegen::{CrateIndex, XllConfig, transpile_from_config_with_abi};
 
-use crate::builder::{BuildOptions, locate_xll_abi, run_build};
+use crate::builder::{BuildOptions, resolve_xll_abi, run_build};
 use crate::error::CliError;
 use crate::manifest::BuildManifest;
 use crate::pe_verify::verify_xll_binary;
@@ -139,8 +139,8 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             })?;
             let cfg_dir = cfg_abs.parent().unwrap_or_else(|| Path::new("."));
             let cfg = XllConfig::load(&cfg_abs)?;
-            let abi = locate_xll_abi(xll_abi_path.as_deref())?;
-            let generated = transpile_from_config(&cfg, cfg_dir, &abi)?;
+            let abi = resolve_xll_abi(xll_abi_path.as_deref())?;
+            let generated = transpile_from_config_with_abi(&cfg, cfg_dir, abi.as_dep())?;
             let target_root = cfg.resolve_target_path(cfg_dir);
             let index = CrateIndex::inspect_crate(&target_root)?;
 

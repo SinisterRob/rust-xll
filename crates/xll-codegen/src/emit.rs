@@ -103,12 +103,38 @@ struct PlannedUdf {
     param_count: usize,
 }
 
-/// Transpile `config` against the inspected `index` into a deterministic [`GeneratedCrate`].
+/// How a generated wrapper crate should depend on `xll-abi`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AbiDependency<'a> {
+    /// Local path dependency (workspace dev runs, CI, or explicit `--xll-abi-path`).
+    Path(&'a Path),
+    /// Published `crates.io` version requirement (used by standalone `cargo install xll-cli`).
+    Version(&'a str),
+}
+
+/// Transpile `config` against the inspected `index` into a deterministic [`GeneratedCrate`],
+/// referencing `xll-abi` via a local filesystem path.
 pub fn generate_wrapper_crate(
     config: &XllConfig,
     index: &CrateIndex,
     target_crate_abs: &Path,
     xll_abi_abs: &Path,
+) -> Result<GeneratedCrate, CodegenError> {
+    generate_wrapper_crate_with_abi(
+        config,
+        index,
+        target_crate_abs,
+        AbiDependency::Path(xll_abi_abs),
+    )
+}
+
+/// Transpile `config` against the inspected `index` into a deterministic [`GeneratedCrate`]
+/// using the specified [`AbiDependency`] strategy for `xll-abi`.
+pub fn generate_wrapper_crate_with_abi(
+    config: &XllConfig,
+    index: &CrateIndex,
+    target_crate_abs: &Path,
+    xll_abi: AbiDependency<'_>,
 ) -> Result<GeneratedCrate, CodegenError> {
     config.validate()?;
 
@@ -265,7 +291,7 @@ pub fn generate_wrapper_crate(
         planned.extend(handle_getters);
     }
 
-    let cargo_toml = emit_cargo_toml(config, target_crate_abs, xll_abi_abs);
+    let cargo_toml = emit_cargo_toml(config, target_crate_abs, xll_abi);
     let build_rs = emit_build_rs();
 
     let mut expected_pe_exports: Vec<String> =
@@ -897,9 +923,18 @@ fn vector_orient_tokens(orient: VectorOrientationConfig) -> &'static str {
     }
 }
 
-fn emit_cargo_toml(config: &XllConfig, target_crate_abs: &Path, xll_abi_abs: &Path) -> String {
+fn emit_cargo_toml(
+    config: &XllConfig,
+    target_crate_abs: &Path,
+    xll_abi: AbiDependency<'_>,
+) -> String {
     let target_path = escape_toml_path(target_crate_abs);
-    let abi_path = escape_toml_path(xll_abi_abs);
+    let abi_dep_line = match xll_abi {
+        AbiDependency::Path(path) => {
+            format!("xll-abi = {{ path = \"{}\" }}", escape_toml_path(path))
+        }
+        AbiDependency::Version(version) => format!("xll-abi = \"{version}\""),
+    };
     let pkg_name = format!("{}_xll", config.addin.name);
     let features_clause = if config.target.features.is_empty() {
         String::new()
@@ -929,7 +964,7 @@ name = "{pkg_name}"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-xll-abi = {{ path = "{abi_path}" }}
+{abi_dep_line}
 {target_pkg} = {{ path = "{target_path}"{features_clause} }}
 
 [profile.release]
@@ -943,8 +978,20 @@ panic = "unwind"
     )
 }
 
-fn escape_toml_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+pub(crate) fn escape_toml_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(rest) = raw.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    stripped.replace('\\', "/")
 }
 
 fn emit_build_rs() -> String {

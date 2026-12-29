@@ -256,7 +256,7 @@ fn generated_reserving_kernels_wrapper_executes_actuarial_benchmarks() {
 
     let abi_path = root.join("crates").join("xll-abi");
     let generated = transpile_from_config(&cfg, &rk_cfg_dir, &abi_path).expect("transpile rk");
-    assert_eq!(generated.udfs.len(), 39);
+    assert_eq!(generated.udfs.len(), 34);
 
     let temp = TempDir::new().expect("tempdir");
     generated.write_to_dir(temp.path()).expect("write rk");
@@ -265,8 +265,8 @@ fn generated_reserving_kernels_wrapper_executes_actuarial_benchmarks() {
     fs::create_dir_all(&tests_dir).expect("mkdir tests");
     let test_src = r#"
 use reserving_kernels_xll::{
-    xlAutoClose, xlAutoFree12, xll_bootstrap_odp, xll_cape_cod_elr, xll_chain_ladder,
-    xll_chain_ladder_reserve, xll_expected_layer, xll_ldf_vw, xll_mack, xll_mack_reserve,
+    xlAutoClose, xlAutoFree12, xll_cape_cod_elr, xll_chain_ladder,
+    xll_chain_ladder_reserve, xll_ldf_vw, xll_mack, xll_mack_reserve,
     xll_mack_summary, xll_mack_tail_summary, xll_mack_total_reserve,
     xll_mack_total_standard_error, xll_odp_fit,
 };
@@ -391,32 +391,6 @@ fn reserving_kernels_udfs_match_published_math_and_leak_zero() {
         assert!((elems[9].as_f64().expect("odp reserve") - cl_total_reserve).abs() < 1e-8);
     }
     unsafe { xlAutoFree12(odp) };
-
-    // 6. Deterministic ODP Bootstrap with StructAdapter (iterations=500, seed=42069) repeated twice.
-    let iters = Xloper12::num(500.0);
-    let seed = Xloper12::num(42069.0);
-    let boot1 = xll_bootstrap_odp(tri.as_raw(), &tail, &iters, &seed);
-    let boot2 = xll_bootstrap_odp(tri.as_raw(), &tail, &iters, &seed);
-    {
-        let (_, _, e1) = unsafe { &*boot1 }.as_multi().expect("boot1");
-        let (_, _, e2) = unsafe { &*boot2 }.as_multi().expect("boot2");
-        assert_eq!(e1.len(), 14);
-        for row in 0..7 {
-            let v1 = e1[row * 2 + 1].as_f64().expect("v1");
-            let v2 = e2[row * 2 + 1].as_f64().expect("v2");
-            assert_eq!(v1.to_bits(), v2.to_bits(), "bootstrap must be bit-identical for same seed");
-        }
-    }
-    unsafe { xlAutoFree12(boot1) };
-    unsafe { xlAutoFree12(boot2) };
-
-    // 7. Excess layer pricing matches closed-form benchmark ($78,331.62 for tail=0 primary layer).
-    let t0 = Xloper12::num(0.0);
-    let top = Xloper12::num(350_000.0);
-    let layer0 = Xloper12::num(0.0);
-    let exp_layer = xll_expected_layer(&t0, &top, &layer0);
-    assert!((unsafe { &*exp_layer }.as_f64().expect("layer") - 78_331.62).abs() < 0.03);
-    unsafe { xlAutoFree12(exp_layer) };
 
     assert_eq!(xlAutoClose(), 1);
     assert!(xll_abi::handles::is_empty());

@@ -13,25 +13,39 @@ pub use config::{
     ErrorModeConfig, ExportSpec, GridAdapterConfig, ReturnMode, StructAdapterConfig,
     StructAdapterField, TargetConfig, VectorOrientationConfig, XllConfig,
 };
-pub use emit::{ExportedUdfRecord, GeneratedCrate, LIFECYCLE_EXPORTS, generate_wrapper_crate};
+pub use emit::{
+    AbiDependency, ExportedUdfRecord, GeneratedCrate, LIFECYCLE_EXPORTS, generate_wrapper_crate,
+    generate_wrapper_crate_with_abi,
+};
 pub use error::CodegenError;
 pub use inspect::{CrateIndex, FnParam, InspectedField, InspectedFn, InspectedStruct};
 
-/// High-level entry point: load `xll.yaml`, inspect the target crate, and emit the XLL wrapper crate.
+/// High-level entry point: load `xll.yaml`, inspect the target crate, and emit the XLL wrapper crate
+/// referencing a local `xll-abi` path.
 pub fn transpile_from_config(
     config: &XllConfig,
     config_dir: &Path,
     xll_abi_path: &Path,
+) -> Result<GeneratedCrate, CodegenError> {
+    let abi_abs = xll_abi_path
+        .canonicalize()
+        .unwrap_or_else(|_| xll_abi_path.to_path_buf());
+    transpile_from_config_with_abi(config, config_dir, AbiDependency::Path(&abi_abs))
+}
+
+/// High-level entry point: load `xll.yaml`, inspect the target crate, and emit the XLL wrapper crate
+/// using the specified [`AbiDependency`] strategy for `xll-abi`.
+pub fn transpile_from_config_with_abi(
+    config: &XllConfig,
+    config_dir: &Path,
+    xll_abi: AbiDependency<'_>,
 ) -> Result<GeneratedCrate, CodegenError> {
     let target_root = config.resolve_target_path(config_dir);
     let index = CrateIndex::inspect_crate(&target_root)?;
     let target_abs = target_root
         .canonicalize()
         .unwrap_or_else(|_| target_root.clone());
-    let abi_abs = xll_abi_path
-        .canonicalize()
-        .unwrap_or_else(|_| xll_abi_path.to_path_buf());
-    generate_wrapper_crate(config, &index, &target_abs, &abi_abs)
+    generate_wrapper_crate_with_abi(config, &index, &target_abs, xll_abi)
 }
 
 #[cfg(test)]
@@ -150,5 +164,43 @@ exports:
 "#;
         let err = XllConfig::from_yaml_str(dup_yaml).expect_err("duplicate must fail");
         assert!(err.to_string().contains("duplicate Excel function name"));
+    }
+
+    #[test]
+    fn escape_toml_path_strips_windows_verbatim_prefixes() {
+        use std::path::Path;
+
+        assert_eq!(
+            emit::escape_toml_path(Path::new("/home/robbit/crate")),
+            "/home/robbit/crate"
+        );
+        assert_eq!(
+            emit::escape_toml_path(Path::new(r"\\?\D:\a\rust-xll\examples\sample-math")),
+            "D:/a/rust-xll/examples/sample-math"
+        );
+        assert_eq!(
+            emit::escape_toml_path(Path::new(r"//?/D:\a\rust-xll\examples\sample-math")),
+            "D:/a/rust-xll/examples/sample-math"
+        );
+        assert_eq!(
+            emit::escape_toml_path(Path::new(r"\\?\UNC\server\share\crate")),
+            "//server/share/crate"
+        );
+    }
+
+    #[test]
+    fn version_abi_dependency_emits_crates_io_requirement() {
+        let root = workspace_root();
+        let sample_dir = root.join("examples").join("sample-math");
+        let cfg = XllConfig::load(&sample_dir.join("xll.yaml")).expect("load config");
+
+        let generated =
+            transpile_from_config_with_abi(&cfg, &sample_dir, AbiDependency::Version("0.1.0"))
+                .expect("codegen with crates.io abi version");
+        assert!(
+            generated.cargo_toml.contains("xll-abi = \"0.1.0\""),
+            "expected version dep in Cargo.toml:\n{}",
+            generated.cargo_toml
+        );
     }
 }

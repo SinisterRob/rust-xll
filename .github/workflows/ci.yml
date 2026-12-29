@@ -35,6 +35,9 @@ jobs:
       - name: Build and PE-verify sample_math.xll natively on Windows MSVC
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           (Get-Content examples/sample-math/xll.yaml) -replace 'backend: "cargo-xwin"', 'backend: "cargo"' | Set-Content examples/sample-math/xll.win.yaml
           cargo run -p xll-cli -- build --config examples/sample-math/xll.win.yaml --output outputs/win-e2e
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run -p xll-cli -- verify outputs/win-e2e/sample_math.xll --manifest outputs/win-e2e/manifest.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use xll_codegen::{BuildBackend, BuildProfile, XllConfig, transpile_from_config};
+use xll_codegen::{
+    AbiDependency, BuildBackend, BuildProfile, XllConfig, transpile_from_config_with_abi,
+};
 
 use crate::error::CliError;
 use crate::manifest::{BuildManifest, create_manifest};
@@ -25,17 +27,46 @@ pub struct BuildOptions {
     pub dry_run: bool,
 }
 
-/// Locate the `xll-abi` runtime crate relative to an explicit override, CWD, or the binary's workspace.
-pub fn locate_xll_abi(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
+/// Resolved `xll-abi` dependency source for generated wrapper crates.
+#[derive(Debug, Clone)]
+pub enum AbiSource {
+    /// Local filesystem checkout (`--xll-abi-path` or detected workspace root).
+    Path(PathBuf),
+    /// Published `crates.io` version requirement when running a standalone installed CLI.
+    Version(String),
+}
+
+impl AbiSource {
+    /// Convert into the borrowed [`AbiDependency`] used by `xll-codegen`.
+    pub fn as_dep(&self) -> AbiDependency<'_> {
+        match self {
+            Self::Path(path) => AbiDependency::Path(path.as_path()),
+            Self::Version(ver) => AbiDependency::Version(ver.as_str()),
+        }
+    }
+
+    fn tool_root(&self) -> Option<PathBuf> {
+        match self {
+            Self::Path(path) => path.parent().and_then(Path::parent).map(Path::to_path_buf),
+            Self::Version(_) => None,
+        }
+    }
+}
+
+/// Resolve `xll-abi` from an explicit override, a local workspace checkout, or fall back
+/// to the matching `crates.io` version when invoked from a standalone `cargo install`.
+pub fn resolve_xll_abi(explicit: Option<&Path>) -> Result<AbiSource, CliError> {
     if let Some(p) = explicit {
         if p.join("Cargo.toml").is_file() {
-            return Ok(p.to_path_buf());
+            return Ok(AbiSource::Path(
+                p.canonicalize().unwrap_or_else(|_| p.to_path_buf()),
+            ));
         }
         return Err(CliError::XllAbiNotFound);
     }
 
     let mut candidates = Vec::new();
-    // 1. Compile-time workspace path (works seamlessly for local cargo installs / dev runs).
+    // 1. Compile-time workspace path (works seamlessly for local dev / CI runs).
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     candidates.push(manifest_dir.join("..").join("xll-abi"));
     // 2. Current working directory workspace layout.
@@ -51,10 +82,10 @@ pub fn locate_xll_abi(explicit: Option<&Path>) -> Result<PathBuf, CliError> {
 
     for cand in candidates {
         if cand.join("Cargo.toml").is_file() {
-            return Ok(cand.canonicalize().unwrap_or(cand));
+            return Ok(AbiSource::Path(cand.canonicalize().unwrap_or(cand)));
         }
     }
-    Err(CliError::XllAbiNotFound)
+    Ok(AbiSource::Version(env!("CARGO_PKG_VERSION").to_string()))
 }
 
 /// Execute the full `rust-xll build` pipeline.
@@ -68,10 +99,10 @@ pub fn run_build(opts: &BuildOptions) -> Result<BuildManifest, CliError> {
         })?;
     let config_dir = config_abs.parent().unwrap_or_else(|| Path::new("."));
     let config = XllConfig::load(&config_abs)?;
-    let xll_abi_path = locate_xll_abi(opts.xll_abi_path.as_deref())?;
+    let abi_source = resolve_xll_abi(opts.xll_abi_path.as_deref())?;
     let target_root = config.resolve_target_path(config_dir);
 
-    let generated = transpile_from_config(&config, config_dir, &xll_abi_path)?;
+    let generated = transpile_from_config_with_abi(&config, config_dir, abi_source.as_dep())?;
 
     fs::create_dir_all(&opts.output_dir).map_err(|source| CliError::Io {
         path: opts.output_dir.clone(),
@@ -88,10 +119,7 @@ pub fn run_build(opts: &BuildOptions) -> Result<BuildManifest, CliError> {
         source,
     })?;
 
-    let tool_root = xll_abi_path
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
+    let tool_root = abi_source.tool_root();
 
     if opts.dry_run {
         let manifest = create_manifest(

@@ -7,6 +7,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/xll-abi"
+readme = "../../README.md"
+keywords = ["excel", "xll", "xloper12", "ffi", "windows"]
+categories = ["api-bindings", "external-ffi-bindings"]
 
 [lints]
 workspace = true
